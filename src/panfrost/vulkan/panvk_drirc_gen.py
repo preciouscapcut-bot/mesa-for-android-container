@@ -6,6 +6,7 @@ import argparse
 import sys
 
 VALID_COMMON_VK_OPTIONS = {
+    "force_vk_devicename",
     "force_vk_vendor",
     "heap_memory_percent",
 }
@@ -35,6 +36,10 @@ def declare_options():
           "Enable fragmentStoresAndAtomics and vertexPipelineStoresAndAtomics on any "
           "architecture. (This may not work reliably and is for debug purposes only!)",
           c_name="force_enable_shader_atomics"),
+        B("panvk_enable_gs_xfb", False,
+          "Advertise experimental support for geometryShader and "
+          "transformFeedback features",
+          c_name="enable_gs_xfb"),
     ]
 
     debug_options = []

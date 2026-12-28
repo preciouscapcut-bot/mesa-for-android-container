@@ -34,11 +34,14 @@
 #include "util/set.h"
 #include "vl/vl_deint_filter.h"
 #include "vl/vl_winsys.h"
+#include "vl/vl_proc.h"
 
 #include "va_private.h"
 #ifdef HAVE_DRISW_KMS
 #include "loader/loader.h"
 #endif
+
+#include "tva_bridge.h"
 
 #include <va/va_drmcommon.h>
 
@@ -132,6 +135,10 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: driver init display_type=%lu\n",
+              (unsigned long)ctx->display_type);
+
    drv = CALLOC(1, sizeof(vlVaDriver));
    if (!drv)
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -159,23 +166,32 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
 #endif
       if (!drv->vscreen)
          drv->vscreen = vl_dri3_screen_create(ctx->native_dpy, ctx->x11_screen);
-      if (!drv->vscreen)
-         drv->vscreen = vl_xlib_swrast_screen_create(ctx->native_dpy, ctx->x11_screen);
+      /* PRoot exposes KGSL but no DRM render node.  When the normal X11
+       * DRI3 path cannot obtain a render device, let the termux-va bridge
+       * create its screen directly. */
+      if (!drv->vscreen && tva_bridge_active())
+         drv->vscreen = tva_bridge_vscreen_create(-1, false);
       break;
    case VA_DISPLAY_WAYLAND:
    case VA_DISPLAY_DRM:
    case VA_DISPLAY_DRM_RENDERNODES: {
       const struct drm_state *drm_info = (struct drm_state *) ctx->drm_state;
+      const int drm_fd = drm_info ? drm_info->fd : -1;
 
-      if (!drm_info || drm_info->fd < 0) {
+      /* A Wayland compositor in a PRoot container may expose no DRM fd at
+       * all.  The termux-va bridge can open KGSL directly, so let it handle
+       * that case instead of rejecting the display before driver init. */
+      if (drm_fd < 0 && !(tva_bridge_active() &&
+                          ctx->display_type == VA_DISPLAY_WAYLAND)) {
          FREE(drv);
          return VA_STATUS_ERROR_INVALID_PARAMETER;
       }
 #ifdef HAVE_DRISW_KMS
-      char* drm_driver_name = loader_get_driver_for_fd(drm_info->fd);
+      char* drm_driver_name = drm_fd >= 0 ?
+         loader_get_driver_for_fd(drm_fd) : NULL;
       if(drm_driver_name) {
          if (strcmp(drm_driver_name, "vgem") == 0)
-            drv->vscreen = vl_vgem_drm_screen_create(drm_info->fd);
+            drv->vscreen = vl_vgem_drm_screen_create(drm_fd);
          FREE(drm_driver_name);
       }
 #endif
@@ -187,7 +203,14 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
           * so don't try to override them.
           */
          bool honor_dri_prime = ctx->display_type == VA_DISPLAY_WAYLAND;
-         drv->vscreen = vl_drm_screen_create(drm_info->fd, honor_dri_prime);
+         bool use_zink = false;
+#ifdef GALLIUM_ZINK
+         use_zink = zink;
+#endif
+         if (tva_bridge_active())
+            drv->vscreen = tva_bridge_vscreen_create(drm_fd, honor_dri_prime);
+         else
+            drv->vscreen = vl_drm_screen_create(drm_fd, honor_dri_prime, use_zink);
       }
       break;
    }
@@ -200,28 +223,44 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
    if (!drv->vscreen)
       goto error_screen;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: driver screen ready\n");
+
+   struct pipe_screen *raw_pscreen = drv->vscreen->pscreen;
+
+   /* termux-va bridge: the underlying screen may lack the video capability
+    * hooks entirely (freedreno, llvmpipe); fill them in directly on the
+    * screen so the init check below passes and capability queries answer
+    * for the bridge's codec set. */
+   if (tva_bridge_active())
+      tva_bridge_screen_set_video_hooks(raw_pscreen);
+
    /* video cannot work if these are not supported */
-   if (!drv->vscreen->pscreen->get_video_param || !drv->vscreen->pscreen->is_video_format_supported)
+   if (!drv->vscreen->pscreen->get_video_param || !drv->vscreen->pscreen->is_video_format_supported) {
+      if (tva_bridge_active())
+         fprintf(stderr, "tva: video capability hooks missing on the underlying screen\n");
       goto error_pipe;
+   }
 
    bool compute_only = drv->vscreen->pscreen->caps.prefer_compute_for_multimedia;
-   drv->pipe = pipe_create_multimedia_context(drv->vscreen->pscreen, compute_only);
-   if (!drv->pipe)
+   drv->pipe = pipe_create_multimedia_context(raw_pscreen, compute_only);
+   if (!drv->pipe) {
+      if (tva_bridge_active())
+         fprintf(stderr, "tva: multimedia context creation failed on the underlying screen\n");
       goto error_pipe;
+   }
+
+   if (tva_bridge_active())
+      tva_bridge_pipe_set_codec_hooks(drv->pipe);
 
    drv->htab = handle_table_create();
    if (!drv->htab)
       goto error_htab;
 
-   bool can_init_compositor = drv->vscreen->pscreen->caps.graphics ||
-                              drv->vscreen->pscreen->caps.compute;
-
-   if (can_init_compositor) {
-      if (!vl_compositor_init(&drv->compositor, drv->pipe, compute_only))
-         goto error_compositor;
-      if (!vl_compositor_init_state(&drv->cstate, drv->pipe))
-         goto error_compositor_state;
-   }
+   drv->surfaces = _mesa_set_create(NULL, _mesa_hash_pointer,
+                                    _mesa_key_pointer_equal);
+   if (!drv->surfaces)
+      goto error_surfaces;
 
    (void) mtx_init(&drv->mutex, mtx_plain);
 
@@ -244,15 +283,16 @@ VA_DRIVER_INIT_FUNC(VADriverContextP ctx)
    snprintf(drv->vendor_string, sizeof(drv->vendor_string),
             "Mesa Gallium driver " PACKAGE_VERSION " for %s",
             drv->vscreen->pscreen->get_name(drv->vscreen->pscreen));
+   if (tva_bridge_active()) {
+      size_t len = strlen(drv->vendor_string);
+      snprintf(drv->vendor_string + len, sizeof(drv->vendor_string) - len,
+               " (termux-va bridge)");
+   }
    ctx->str_vendor = drv->vendor_string;
 
    return VA_STATUS_SUCCESS;
 
-error_compositor_state:
-   if (can_init_compositor)
-      vl_compositor_cleanup(&drv->compositor);
-
-error_compositor:
+error_surfaces:
    handle_table_destroy(drv->htab);
 
 error_htab:
@@ -281,13 +321,20 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: create context config=%u size=%dx%d targets=%d\n",
+              config_id, picture_width, picture_height, num_render_targets);
+
    drv = VL_VA_DRIVER(ctx);
    mtx_lock(&drv->mutex);
    config = handle_table_get(drv->htab, config_id);
    mtx_unlock(&drv->mutex);
 
    if (!config)
+   {
+      fprintf(stderr, "tva-va: create context invalid config\n");
       return VA_STATUS_ERROR_INVALID_CONFIG;
+   }
 
    bool is_decode = config->entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM;
    bool is_encode = config->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE;
@@ -296,13 +343,7 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
    if (!(picture_width && picture_height) && !is_vpp)
       return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
 
-   create_decoder = is_encode;
-
-   if (is_vpp && drv->vscreen->pscreen->get_video_param(drv->vscreen->pscreen,
-                                                        PIPE_VIDEO_PROFILE_UNKNOWN,
-                                                        PIPE_VIDEO_ENTRYPOINT_PROCESSING,
-                                                        PIPE_VIDEO_CAP_SUPPORTED))
-      create_decoder = true;
+   create_decoder = is_encode || is_vpp;
 
    if (!is_vpp) {
       min_supported_width = drv->vscreen->pscreen->get_video_param(drv->vscreen->pscreen,
@@ -329,10 +370,8 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
 
    context->templat.profile = config->profile;
    context->templat.entrypoint = config->entrypoint;
-   context->templat.chroma_format = PIPE_VIDEO_CHROMA_FORMAT_420;
    context->templat.width = picture_width;
    context->templat.height = picture_height;
-   context->templat.expect_chunked_decode = true;
    context->desc.base.profile = config->profile;
    context->desc.base.entry_point = config->entrypoint;
 
@@ -405,6 +444,14 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
       }
       break;
 
+   case PIPE_VIDEO_FORMAT_VP9:
+      if (is_encode) {
+         context->desc.vp9enc.rate_ctrl_method = config->rc;
+         context->desc.vp9enc.frame_rate_num = 30;
+         context->desc.vp9enc.frame_rate_den = 1;
+      }
+      break;
+
    case PIPE_VIDEO_FORMAT_AV1:
       if (is_encode) {
          context->templat.max_references = PIPE_AV1_MAX_REFERENCES;
@@ -426,25 +473,28 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
       break;
    }
 
-   mtx_init(&context->mutex, mtx_plain);
-   context->surfaces = _mesa_set_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
-   context->buffers = _mesa_set_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
-
    mtx_lock(&drv->mutex);
    *context_id = handle_table_add(drv->htab, context);
    mtx_unlock(&drv->mutex);
 
    if (create_decoder) {
       mtx_lock(&drv->mutex);
-      context->decoder = drv->pipe->create_video_codec(drv->pipe, &context->templat);
+      if (is_vpp)
+         context->decoder = vl_create_proc(drv->pipe, &context->templat);
+      else
+         context->decoder = drv->pipe->create_video_codec(drv->pipe, &context->templat);
       mtx_unlock(&drv->mutex);
       if (!context->decoder) {
          vlVaDestroyContext(ctx, *context_id);
          *context_id = VA_INVALID_ID;
          return VA_STATUS_ERROR_ALLOCATION_FAILED;
       }
+      pipe_reference_init(&context->decoder->reference, 1);
    }
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: create context success id=%u decoder=%p\n",
+              *context_id, (void *)context->decoder);
    return VA_STATUS_SUCCESS;
 }
 
@@ -457,6 +507,9 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: destroy context id=%u\n", context_id);
+
    if (context_id == 0)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
@@ -468,30 +521,9 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
    }
 
-   mtx_lock(&context->mutex);
-
-   set_foreach(context->surfaces, entry) {
-      vlVaSurface *surf = (vlVaSurface *)entry->key;
-      assert(surf->ctx == context);
-      surf->ctx = NULL;
-      if (surf->fence && context->decoder && context->decoder->destroy_fence) {
-         context->decoder->destroy_fence(context->decoder, surf->fence);
-         surf->fence = NULL;
-      }
-   }
-   _mesa_set_destroy(context->surfaces, NULL);
-
-   set_foreach(context->buffers, entry) {
-      vlVaBuffer *buf = (vlVaBuffer *)entry->key;
-      assert(buf->ctx == context);
-      vlVaGetBufferFeedback(buf);
-      buf->ctx = NULL;
-      if (buf->fence && context->decoder && context->decoder->destroy_fence) {
-         context->decoder->destroy_fence(context->decoder, buf->fence);
-         buf->fence = NULL;
-      }
-   }
-   _mesa_set_destroy(context->buffers, NULL);
+   /* Exported dma-bufs may outlive this context. Complete the bridge's
+    * pending CPU copies before dropping the context's codec reference. */
+   tva_bridge_finish_decode(context->decoder);
 
    bool is_encode = context->desc.base.entry_point == PIPE_VIDEO_ENTRYPOINT_ENCODE;
    switch (u_reduce_video_profile(context->desc.base.profile)) {
@@ -500,9 +532,17 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
          if (context->desc.h264enc.frame_idx)
             _mesa_hash_table_destroy(context->desc.h264enc.frame_idx, NULL);
          for (uint32_t i = 0; i < ARRAY_SIZE(context->desc.h264enc.dpb); i++) {
-            struct pipe_video_buffer *buf = context->desc.h264enc.dpb[i].buffer;
-            if (buf && !context->desc.h264enc.dpb[i].id)
-               buf->destroy(buf);
+            uint32_t id = context->desc.h264enc.dpb[i].id;
+            if (id) {
+               vlVaSurface *surf = handle_table_get(drv->htab, id);
+               assert(surf);
+               surf->dpb_id = NULL;
+               surf->dpb_buffer = NULL;
+            } else {
+               struct pipe_video_buffer *buf = context->desc.h264enc.dpb[i].buffer;
+               if (buf)
+                  buf->destroy(buf);
+            }
          }
          util_dynarray_fini(&context->desc.h264enc.raw_headers);
       } else {
@@ -516,9 +556,17 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
          if (context->desc.h265enc.frame_idx)
             _mesa_hash_table_destroy(context->desc.h265enc.frame_idx, NULL);
          for (uint32_t i = 0; i < ARRAY_SIZE(context->desc.h265enc.dpb); i++) {
-            struct pipe_video_buffer *buf = context->desc.h265enc.dpb[i].buffer;
-            if (buf && !context->desc.h265enc.dpb[i].id)
-               buf->destroy(buf);
+            uint32_t id = context->desc.h265enc.dpb[i].id;
+            if (id) {
+               vlVaSurface *surf = handle_table_get(drv->htab, id);
+               assert(surf);
+               surf->dpb_id = NULL;
+               surf->dpb_buffer = NULL;
+            } else {
+               struct pipe_video_buffer *buf = context->desc.h265enc.dpb[i].buffer;
+               if (buf)
+                  buf->destroy(buf);
+            }
          }
          util_dynarray_fini(&context->desc.h265enc.raw_headers);
       } else {
@@ -530,9 +578,17 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
    case PIPE_VIDEO_FORMAT_AV1:
       if (is_encode) {
          for (uint32_t i = 0; i < ARRAY_SIZE(context->desc.av1enc.dpb); i++) {
-            struct pipe_video_buffer *buf = context->desc.av1enc.dpb[i].buffer;
-            if (buf && !context->desc.av1enc.dpb[i].id)
-               buf->destroy(buf);
+            uint32_t id = context->desc.av1enc.dpb[i].id;
+            if (id) {
+               vlVaSurface *surf = handle_table_get(drv->htab, id);
+               assert(surf);
+               surf->dpb_id = NULL;
+               surf->dpb_buffer = NULL;
+            } else {
+               struct pipe_video_buffer *buf = context->desc.av1enc.dpb[i].buffer;
+               if (buf)
+                  buf->destroy(buf);
+            }
          }
          util_dynarray_fini(&context->desc.av1enc.raw_headers);
       }
@@ -542,14 +598,11 @@ vlVaDestroyContext(VADriverContextP ctx, VAContextID context_id)
       break;
    }
 
-   if (context->decoder)
-      context->decoder->destroy(context->decoder);
+   pipe_video_codec_reference(&context->decoder, NULL);
    if (context->deint) {
       vl_deint_filter_cleanup(context->deint);
       FREE(context->deint);
    }
-   mtx_unlock(&context->mutex);
-   mtx_destroy(&context->mutex);
    FREE(context->desc.base.decrypt_key);
    util_dynarray_fini(&context->bs.buffers);
    util_dynarray_fini(&context->bs.sizes);
@@ -569,12 +622,10 @@ vlVaTerminate(VADriverContextP ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
    drv = ctx->pDriverData;
-   vl_compositor_cleanup_state(&drv->cstate);
-   vl_compositor_cleanup(&drv->compositor);
-   if (drv->pipe2)
-      drv->pipe2->destroy(drv->pipe2);
+   pipe_video_codec_reference(&drv->proc, NULL);
    drv->pipe->destroy(drv->pipe);
    drv->vscreen->destroy(drv->vscreen);
+   _mesa_set_destroy(drv->surfaces, NULL);
    handle_table_destroy(drv->htab);
    mtx_destroy(&drv->mutex);
    FREE(drv);

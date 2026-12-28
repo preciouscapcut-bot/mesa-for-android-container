@@ -30,6 +30,12 @@
 #include "freedreno_util.h"
 
 #include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "drm-uapi/drm_fourcc.h"
 
 /* XXX this should go away, needed for 'struct winsys_handle' */
@@ -146,8 +152,6 @@ rebind_resource(struct fd_resource *rsc) assert_dt
 {
    struct fd_screen *screen = fd_screen(rsc->b.b.screen);
 
-   assert(!(rsc->b.b.bind & FD_BIND_GLOBAL_BUFFER));
-
    fd_screen_lock(screen);
    fd_resource_lock(rsc);
 
@@ -159,10 +163,64 @@ rebind_resource(struct fd_resource *rsc) assert_dt
    fd_screen_unlock(screen);
 }
 
+/*
+ * External producers (for example a VA decoder writing a shared dma-buf)
+ * can update the backing BO without changing the BO handle or the resource
+ * sequence number.  Gallium's external-image paths call resource_changed()
+ * in that situation so the driver can invalidate any derived texture state.
+ * Freedreno normally reaches this path when a resource is reallocated; make
+ * the same cache invalidation explicit for imported resources as well.
+ */
+static void
+fd_resource_changed(struct pipe_screen *pscreen, struct pipe_resource *prsc) assert_dt
+{
+   (void)pscreen;
+   if (!prsc)
+      return;
+
+   if (getenv("DMD_VA_LOG"))
+      fprintf(stderr, "tva-fd resource_changed res=%p fmt=%d %ux%u\n",
+              (void *)prsc, prsc->format, prsc->width0, prsc->height0);
+
+   struct fd_resource *rsc = fd_resource(prsc);
+   fd_resource_lock(rsc);
+   rsc->tva_external_sync_valid = false;
+   rsc->tva_external_barrier_pending = true;
+   fd_resource_unlock(rsc);
+
+   /* The termux-va bridge writes a stable linear imported resource in place.
+    * Its sampler descriptor does not change between frames, so invalidate
+    * only the external cache handoff instead of rebuilding every shader
+    * state object on each frame.  Keep the normal rebind path for all other
+    * external-image users. */
+   const char *bridge_env = getenv("TERMUX_VA_BRIDGE");
+   const bool tva_in_place = rsc->b.is_shared && bridge_env &&
+                             strcmp(bridge_env, "0") != 0 &&
+                             strcmp(bridge_env, "false") != 0 &&
+                             strcmp(bridge_env, "off") != 0;
+   if (!tva_in_place) {
+      fd_resource_set_usage(prsc, FD_DIRTY_TEX);
+      rebind_resource(rsc);
+   }
+
+   /* A lowered multi-plane import is represented by a linked resource chain;
+    * invalidate each plane's cached texture state when the external producer
+    * publishes a new frame. */
+   if (prsc->next)
+      fd_resource_changed(pscreen, prsc->next);
+}
+
 static inline void
 fd_resource_set_bo(struct fd_resource *rsc, struct fd_bo *bo)
 {
    struct fd_screen *screen = fd_screen(rsc->b.b.screen);
+
+   if (getenv("DMD_VA_PROBE") &&
+       (rsc->b.is_shared || (bo && (bo->alloc_flags & FD_BO_SHARED))))
+      fprintf(stderr, "tva-fd set_bo pid=%d res=%p old=%u new=%u shared=%d\n",
+              (int)getpid(), (void *)rsc,
+              rsc->bo ? rsc->bo->handle : 0,
+              bo ? bo->handle : 0, rsc->b.is_shared);
 
    rsc->bo = bo;
    rsc->seqno = seqno_next_u16(&screen->rsc_seqno);
@@ -199,10 +257,8 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
       COND(prsc->bind & PIPE_BIND_SHARED, FD_BO_SHARED) |
       COND(prsc->bind & PIPE_BIND_SCANOUT, FD_BO_SCANOUT);
 
-   if (rsc->bo) {
-      assert(!(rsc->b.b.bind & FD_BIND_GLOBAL_BUFFER));
+   if (rsc->bo)
       fd_bo_del(rsc->bo);
-   }
 
    struct fd_bo *bo =
       fd_bo_new(screen->dev, size, flags, "%ux%ux%u@%u:%x", prsc->width0,
@@ -251,7 +307,7 @@ do_blit(struct fd_context *ctx, const struct pipe_blit_info *blit,
  */
 void
 fd_replace_buffer_storage(struct pipe_context *pctx, struct pipe_resource *pdst,
-                          struct pipe_resource *psrc, unsigned num_rebinds, uint32_t rebind_mask,
+                          struct pipe_resource *psrc, unsigned num_rebinds, uint64_t rebind_mask,
                           uint32_t delete_buffer_id)
 {
    struct fd_context *ctx = fd_context(pctx);
@@ -270,8 +326,6 @@ fd_replace_buffer_storage(struct pipe_context *pctx, struct pipe_resource *pdst,
    assert(src->track->batch_mask == 0);
    assert(src->track->write_batch == NULL);
    assert(memcmp(&dst->layout, &src->layout, sizeof(dst->layout)) == 0);
-   assert(!(psrc->bind & FD_BIND_GLOBAL_BUFFER));
-   assert(!(pdst->bind & FD_BIND_GLOBAL_BUFFER));
 
    /* get rid of any references that batch-cache might have to us (which
     * should empty/destroy rsc->batches hashset)
@@ -364,9 +418,6 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
    if (prsc->next)
       return false;
 
-   if (prsc->bind & FD_BIND_GLOBAL_BUFFER)
-      return false;
-
    /* Flush any pending batches writing the resource before we go mucking around
     * in its insides.  The blit would immediately cause the batch to be flushed,
     * anyway.
@@ -434,6 +485,13 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
     */
    struct fd_resource *shadow = fd_resource(pshadow);
 
+   if (getenv("DMD_VA_PROBE"))
+      fprintf(stderr, "tva-fd shadow pid=%d res=%p old=%u shadow=%p new=%u shared=%d/%d modifier=%" PRIx64 "\n",
+              (int)getpid(), (void *)rsc,
+              rsc->bo ? rsc->bo->handle : 0, (void *)shadow,
+              shadow->bo ? shadow->bo->handle : 0,
+              rsc->b.is_shared, shadow->b.is_shared, modifier);
+
    DBG("shadow: %p (%d, %p) -> %p (%d, %p)", rsc, rsc->b.b.reference.count,
        rsc->track, shadow, shadow->b.b.reference.count, shadow->track);
 
@@ -471,6 +529,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
    blit.src.format = pshadow->format;
    blit.mask = util_format_get_mask(prsc->format);
    blit.filter = PIPE_TEX_FILTER_NEAREST;
+
+   /* a separate stencil is not part of what was shadowed */
+   if (rsc->stencil)
+      blit.mask &= ~PIPE_MASK_S;
 
 #define set_box(field, val)                                                    \
    do {                                                                        \
@@ -694,7 +756,7 @@ fd_flush_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
     * to the kernel for the fence to be added to the backing GEM
     * object.
     */
-   if (ctx->no_implicit_sync)
+   if (ctx->no_implicit_sync && !ctx->screen->is_kgsl)
       return;
 
    flush_resource(ctx, rsc, PIPE_MAP_READ);
@@ -703,6 +765,17 @@ fd_flush_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
     * way to the kernel:
     */
    fd_resource_wait(ctx, rsc, FD_BO_PREP_FLUSH);
+
+   /* KGSL does not attach Mesa's tracked render fence to an exported dma-buf.
+    * If the window-system path is not carrying the next submission's native
+    * fence explicitly, wait here before handing the resource to an
+    * implicit-sync consumer.  The explicit Present-fence path avoids this
+    * per-frame CPU stall. The compatibility opt-out restores the previous
+    * window-system behavior without changing resource submission or API fences.
+    */
+   if (ctx->screen->is_kgsl && !ctx->explicit_present_fence &&
+       !ctx->disable_present_wait_fence)
+      fd_resource_wait(ctx, rsc, FD_BO_PREP_READ);
 }
 
 static void
@@ -714,15 +787,36 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
    struct fd_resource *rsc = fd_resource(ptrans->resource);
    struct fd_transfer *trans = fd_transfer(ptrans);
 
+   if (getenv("DMD_VA_PROBE"))
+      fprintf(stderr, "tva-fd unmap res=%p bo=%u shared=%d usage=%#x staging=%p upload=%p\n",
+              (void *)ptrans->resource, rsc->bo ? rsc->bo->handle : 0,
+              rsc->b.is_shared,
+              ptrans->usage, (void *)trans->staging_prsc,
+              trans->upload_ptr);
+
    if (trans->staging_prsc) {
-      if (ptrans->usage & PIPE_MAP_WRITE)
+      if (ptrans->usage & PIPE_MAP_WRITE) {
+         /* The CPU has just populated the staging BO.  KGSL does not provide
+          * implicit cache maintenance for this CPU-to-GPU handoff, so clean
+          * it before the blit reads the staging contents. */
+         fd_bo_sync_to_gpu(fd_resource(trans->staging_prsc)->bo);
          fd_blit_from_staging(ctx, trans);
+      }
       pipe_resource_reference(&trans->staging_prsc, NULL);
    }
 
    if (trans->upload_ptr) {
       fd_bo_upload(rsc->bo, trans->upload_ptr, ptrans->box.x, ptrans->box.width);
+      fd_bo_sync_to_gpu(rsc->bo);
       free(trans->upload_ptr);
+   } else if (ptrans->usage & PIPE_MAP_WRITE) {
+      /* Direct maps and upload-manager maps write the BO from the CPU. */
+      fd_bo_sync_to_gpu(rsc->bo);
+   } else if (ptrans->usage & PIPE_MAP_READ) {
+      /* Complete the GPU-to-dma-buf transition after a shared resource has
+       * been observed by the CPU.  This is needed by KGSL consumers that
+       * import the same dma-buf in a separate GPU context. */
+      fd_bo_sync_to_gpu(rsc->bo);
    }
 
    util_range_add(&rsc->b.b, &rsc->valid_buffer_range, ptrans->box.x,
@@ -959,6 +1053,15 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
          if (ret)
             return NULL;
       }
+
+      /* A shared resource may have just been written by a GPU producer in a
+       * different API context (for example the VA compositor).  KGSL does not
+       * provide an implicit dma-buf cache transition for that handoff.  Flush
+       * the producer's cache before exposing the resource to a CPU mapping;
+       * this also makes the completed contents visible to a subsequent GPU
+       * import in another context. */
+      if ((usage & PIPE_MAP_READ) && rsc->b.is_shared)
+         fd_bo_sync_to_gpu(rsc->bo);
    }
 
    return resource_transfer_map_unsync(pctx, prsc, level, usage, box, trans);
@@ -1080,6 +1183,15 @@ fd_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *prsc)
 static uint64_t
 fd_resource_modifier(struct fd_resource *rsc)
 {
+   struct fd_screen *screen = fd_screen(rsc->b.b.screen);
+
+   if (screen->kgsl_dmabuf) {
+      if (rsc->layout.tile_mode == 0 && !rsc->layout.ubwc_layer_size)
+         return DRM_FORMAT_MOD_LINEAR;
+
+      return DRM_FORMAT_MOD_INVALID;
+   }
+
    if (rsc->layout.ubwc_layer_size)
       return DRM_FORMAT_MOD_QCOM_COMPRESSED;
 
@@ -1097,7 +1209,16 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
                        unsigned usage)
    assert_dt
 {
+   /* Planar DRI images store their planes in a resource chain. Match the
+    * plane selection used by resource_get_param, including FD exports. */
+   prsc = util_resource_at_index(prsc, handle->plane);
+   if (!prsc)
+      return false;
    struct fd_resource *rsc = fd_resource(prsc);
+   /* Keep track of resources imported from an external handle.  The
+    * is_shared bit is also set when a newly allocated resource is exported,
+    * so it must be sampled before this function marks the resource shared. */
+   const bool imported = rsc->b.is_shared;
 
    rsc->b.is_shared = true;
 
@@ -1105,6 +1226,26 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
       tc_buffer_disable_cpu_storage(&rsc->b.b);
 
    handle->modifier = fd_resource_modifier(rsc);
+
+   if (fd_screen(pscreen)->kgsl_dmabuf) {
+      handle->modifier = DRM_FORMAT_MOD_LINEAR;
+
+      if (!(prsc->bind & PIPE_BIND_SHARED)) {
+         /* Preserve the shared binding for callers which cache the resource
+          * usage, but never replace storage that was imported from an
+          * external dma-buf. */
+         prsc->bind |= PIPE_BIND_SHARED;
+
+         if (!imported) {
+            struct fd_context *ctx = fd_screen_aux_context_get(pscreen);
+            bool ret = fd_try_shadow_resource(ctx, rsc, 0, NULL,
+                                              handle->modifier);
+            fd_screen_aux_context_put(pscreen);
+            if (!ret)
+               return false;
+         }
+      }
+   }
 
    if (prsc->target != PIPE_BUFFER) {
       struct fdl_metadata metadata = {
@@ -1117,8 +1258,10 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
 
    bool ret = fd_screen_bo_get_handle(pscreen, rsc->bo, rsc->scanout,
                                       fd_resource_pitch(rsc, 0), handle);
+   if (ret)
+      handle->offset = fd_resource_offset(rsc, 0, handle->layer);
 
-   if (!ret && !(prsc->bind & PIPE_BIND_SHARED)) {
+   if (!ret && !imported && !(prsc->bind & PIPE_BIND_SHARED)) {
 
       pctx = threaded_context_unwrap_sync(pctx);
 
@@ -1166,8 +1309,6 @@ fd_resource_get_param(struct pipe_screen *pscreen,
       return true;
    case PIPE_RESOURCE_PARAM_OFFSET:
       if (fd_resource_ubwc_enabled(rsc, level)) {
-         if (plane > 0)
-            debug_warning("Unsupported offset query!\n");
          *value = fd_resource_ubwc_offset(rsc, level, layer);
       } else {
          *value = fd_resource_offset(rsc, level, layer);
@@ -1311,6 +1452,20 @@ get_best_layout(struct fd_screen *screen,
    if (FD_DBG(NOTILE))
        return FD_LAYOUT_LINEAR;
 
+   if (screen->kgsl_dmabuf &&
+       (tmpl->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT))) {
+      if (has_implicit_modifier(modifiers, count) ||
+          drm_find_modifier(DRM_FORMAT_MOD_LINEAR, modifiers, count)) {
+         perf_debug("%" PRSC_FMT ": forcing linear: kgsl shared/scanout resource",
+                    PRSC_ARGS(tmpl));
+         return FD_LAYOUT_LINEAR;
+      }
+
+      perf_debug("%" PRSC_FMT ": kgsl shared/scanout resource requires linear",
+                 PRSC_ARGS(tmpl));
+      return FD_LAYOUT_ERROR;
+   }
+
    /* Shared resources without explicit modifiers must always be linear */
    if (!can_explicit && (tmpl->bind & PIPE_BIND_SHARED)) {
       perf_debug("%" PRSC_FMT
@@ -1439,6 +1594,29 @@ fd_resource_allocate_and_resolve(struct pipe_screen *pscreen,
 }
 
 /**
+ * A resource whose format has more than one plane must end up with one
+ * pipe_resource per plane, chained via ->next (see fd_resource_plane()).
+ * Check that once allocation is done, rather than assuming in advance which
+ * mechanism produced it: the dri frontend can build the chain itself
+ * (importing an EGLImage plane by plane), or a driver hook can self-allocate
+ * every plane in one call.  Either is fine; a resource left short a plane is
+ * not.
+ */
+static bool
+resource_missing_planes(struct pipe_resource *prsc)
+{
+   unsigned nplanes = util_format_get_num_planes(prsc->format);
+
+   if (util_resource_num(prsc) >= nplanes)
+      return false;
+
+   perf_debug("%" PRSC_FMT ": multi-planar resource is missing %u of %u planes",
+              PRSC_ARGS(prsc), nplanes - util_resource_num(prsc), nplanes);
+
+   return true;
+}
+
+/**
  * Create a new texture object, using the given template info.
  */
 static struct pipe_resource *
@@ -1479,6 +1657,11 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
       if (!rsc)
          return NULL;
 
+      if (resource_missing_planes(&rsc->b.b)) {
+         fd_resource_destroy(pscreen, &rsc->b.b);
+         return NULL;
+      }
+
       return &rsc->b.b;
    }
 
@@ -1488,8 +1671,38 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
       return NULL;
    rsc = fd_resource(prsc);
 
+   struct pipe_resource *uv_prsc = NULL;
+   struct fd_resource *uv_rsc = NULL;
+
+   if (screen->layout_multiplanar_resource &&
+       (tmpl->format == PIPE_FORMAT_R8_G8B8_420_UNORM ||
+        tmpl->format == PIPE_FORMAT_Y8_U8V8_420_UNORM)) {
+      struct pipe_resource uv_tmpl = *tmpl;
+      uv_tmpl.format = PIPE_FORMAT_R8G8_UNORM;
+      uv_tmpl.width0 = DIV_ROUND_UP(tmpl->width0, 2);
+      uv_tmpl.height0 = DIV_ROUND_UP(tmpl->height0, 2);
+
+      uint32_t uv_size = 0;
+      uv_prsc = fd_resource_allocate_and_resolve(pscreen, &uv_tmpl, modifiers, count, &uv_size);
+      if (!uv_prsc) {
+         fd_resource_destroy(pscreen, prsc);
+         return NULL;
+      }
+      uv_rsc = fd_resource(uv_prsc);
+
+      size = screen->layout_multiplanar_resource(rsc, uv_rsc);
+   }
+
    realloc_bo(rsc, size);
    if (!rsc->bo)
+      goto fail;
+
+   if (uv_prsc) {
+      uv_rsc->bo = fd_bo_ref(rsc->bo);
+      prsc->next = uv_prsc;
+   }
+
+   if (resource_missing_planes(prsc))
       goto fail;
 
    return prsc;
@@ -1529,6 +1742,15 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
 
    DBG("%" PRSC_FMT ", modifier=%" PRIx64, PRSC_ARGS(prsc), handle->modifier);
 
+   if (screen->kgsl_dmabuf &&
+       handle->modifier != DRM_FORMAT_MOD_LINEAR &&
+       handle->modifier != DRM_FORMAT_MOD_INVALID) {
+      if (FD_DBG(LAYOUT))
+         mesa_loge("kgsl cannot import non-linear modifier %" PRIx64,
+                   handle->modifier);
+      goto fail;
+   }
+
    rsc->b.is_shared = true;
 
    struct fd_bo *bo = fd_screen_bo_from_handle(pscreen, handle);
@@ -1536,6 +1758,25 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
       if (FD_DBG(LAYOUT))
          mesa_loge("handle import failed for: %" PRSC_FMT, PRSC_ARGS(tmpl));
       goto fail;
+   }
+
+   if (getenv("DMD_VA_PROBE") && handle->type == WINSYS_HANDLE_TYPE_FD) {
+      struct stat st;
+      if (fstat((int)handle->handle, &st) == 0)
+         fprintf(stderr, "tva-fd import res=%p fd=%d dev=%ju ino=%ju bo=%u "
+                 "fmt=%s %ux%u stride=%u offset=%u shared=%d\n",
+                 (void *)rsc, (int)handle->handle,
+                 (uintmax_t)st.st_dev, (uintmax_t)st.st_ino,
+                 fd_bo_handle(bo), util_format_short_name(tmpl->format),
+                 tmpl->width0, tmpl->height0, handle->stride, handle->offset,
+                 rsc->b.is_shared);
+      else
+         fprintf(stderr, "tva-fd import res=%p fd=%d fstat errno=%d bo=%u "
+                 "fmt=%s %ux%u stride=%u offset=%u shared=%d\n",
+                 (void *)rsc, (int)handle->handle, errno, fd_bo_handle(bo),
+                 util_format_short_name(tmpl->format), tmpl->width0,
+                 tmpl->height0, handle->stride, handle->offset,
+                 rsc->b.is_shared);
    }
 
    fd_resource_set_bo(rsc, bo);
@@ -1550,7 +1791,7 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
       goto fail;
    }
 
-   if (rsc->layout.pitch0 != handle->stride) {
+   if (tmpl->target != PIPE_BUFFER && rsc->layout.pitch0 != handle->stride) {
       if (FD_DBG(LAYOUT))
          mesa_loge("invalid pitch (%u vs %u) for: %" PRSC_FMT, rsc->layout.pitch0,
                    handle->stride, PRSC_ARGS(tmpl));
@@ -1754,6 +1995,11 @@ fd_resource_from_memobj(struct pipe_screen *pscreen,
       return NULL;
    }
 
+   if (resource_missing_planes(prsc)) {
+      fd_resource_destroy(pscreen, prsc);
+      return NULL;
+   }
+
    /* Share the bo with the memory object. */
    fd_resource_set_bo(rsc, fd_bo_ref(memobj->bo));
 
@@ -1805,6 +2051,7 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
    pscreen->resource_from_handle = fd_resource_from_handle;
    pscreen->resource_get_handle = fd_resource_get_handle;
    pscreen->resource_get_param = fd_resource_get_param;
+   pscreen->resource_changed = fd_resource_changed;
    pscreen->resource_destroy = u_transfer_helper_resource_destroy;
 
    pscreen->transfer_helper =

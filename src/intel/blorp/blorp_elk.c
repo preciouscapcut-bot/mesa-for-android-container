@@ -183,10 +183,12 @@ blorp_compile_cs_elk(struct blorp_context *blorp, void *mem_ctx,
    };
 }
 
+#pragma pack(push, 1)
 struct blorp_sf_key {
    struct blorp_base_key base;
    struct elk_sf_prog_key key;
 };
+#pragma pack(pop)
 
 static bool
 blorp_ensure_sf_program_elk(struct blorp_batch *batch,
@@ -201,10 +203,10 @@ blorp_ensure_sf_program_elk(struct blorp_batch *batch,
    if (compiler->devinfo->ver >= 6)
       return true;
 
-   struct blorp_sf_key key = {
-      .base = BLORP_BASE_KEY_INIT(BLORP_SHADER_TYPE_GFX4_SF,
-                                  BLORP_SHADER_PIPELINE_RENDER),
-   };
+   struct blorp_sf_key key;
+   BLORP_KEY_INIT(key, blorp,
+                  BLORP_SHADER_TYPE_GFX4_SF,
+                  BLORP_SHADER_PIPELINE_RENDER);
 
    /* Everything gets compacted in vertex setup, so we just need a
     * pass-through for the correct number of input varyings.
@@ -222,7 +224,8 @@ blorp_ensure_sf_program_elk(struct blorp_batch *batch,
           sizeof(key.key.interp_mode));
 
    if (blorp->lookup_shader(batch, &key, sizeof(key),
-                            &params->sf_prog_kernel, &params->sf_prog_data))
+                            &params->sf_prog_kernel, &params->sf_prog_data,
+                            NULL))
       return true;
 
    void *mem_ctx = ralloc_context(NULL);
@@ -243,7 +246,9 @@ blorp_ensure_sf_program_elk(struct blorp_batch *batch,
       blorp->upload_shader(batch, MESA_SHADER_NONE,
                            &key, sizeof(key), program, program_size,
                            (void *)&prog_data_tmp, sizeof(prog_data_tmp),
-                           &params->sf_prog_kernel, &params->sf_prog_data);
+                           NULL,
+                           &params->sf_prog_kernel, &params->sf_prog_data,
+                           NULL);
 
    ralloc_free(mem_ctx);
 
@@ -269,17 +274,18 @@ blorp_params_get_layer_offset_vs_elk(struct blorp_batch *batch,
                                      struct blorp_params *params)
 {
    struct blorp_context *blorp = batch->blorp;
-   struct layer_offset_vs_key blorp_key = {
-      .base = BLORP_BASE_KEY_INIT(BLORP_SHADER_TYPE_LAYER_OFFSET_VS,
-                                  BLORP_SHADER_PIPELINE_RENDER),
-   };
+   struct layer_offset_vs_key blorp_key;
+   BLORP_KEY_INIT(blorp_key, blorp,
+                  BLORP_SHADER_TYPE_LAYER_OFFSET_VS,
+                  BLORP_SHADER_PIPELINE_RENDER);
 
    struct elk_fs_prog_data *fs_prog_data = params->fs_prog_data;
    if (fs_prog_data)
       blorp_key.num_inputs = fs_prog_data->num_varying_inputs;
 
    if (blorp->lookup_shader(batch, &blorp_key, sizeof(blorp_key),
-                            &params->vs_prog_kernel, &params->vs_prog_data))
+                            &params->vs_prog_kernel, &params->vs_prog_data,
+                            &params->vs_info))
       return true;
 
    void *mem_ctx = ralloc_context(NULL);
@@ -336,8 +342,9 @@ blorp_params_get_layer_offset_vs_elk(struct blorp_batch *batch,
       blorp->upload_shader(batch, MESA_SHADER_VERTEX,
                            &blorp_key, sizeof(blorp_key),
                            p.kernel, p.kernel_size,
-                           p.prog_data, p.prog_data_size,
-                           &params->vs_prog_kernel, &params->vs_prog_data);
+                           p.prog_data, p.prog_data_size, p.bin,
+                           &params->vs_prog_kernel, &params->vs_prog_data,
+                           &params->vs_info);
 
    ralloc_free(mem_ctx);
    return result;

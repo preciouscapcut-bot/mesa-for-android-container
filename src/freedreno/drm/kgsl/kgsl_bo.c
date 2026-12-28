@@ -3,6 +3,7 @@
 #include "util/os_mman.h"
 
 #include <linux/dma-heap.h>
+#include <poll.h>
 
 static uint64_t
 kgsl_bo_iova(struct fd_bo *bo)
@@ -34,11 +35,38 @@ kgsl_bo_madvise(struct fd_bo *bo, int willneed)
     return willneed;
 }
 
+int
+kgsl_bo_wait_dmabuf(struct fd_bo *bo, uint32_t op)
+{
+    struct kgsl_bo *kgsl_bo = to_kgsl_bo(bo);
+    if (kgsl_bo->bo_type != KGSL_BO_IMPORT)
+        return 0;
+    if (kgsl_bo->import_fd < 0)
+        return -EBADF;
+
+    struct pollfd pfd = {
+        .fd = kgsl_bo->import_fd,
+        .events = (op & FD_BO_PREP_WRITE) ? POLLOUT : POLLIN,
+    };
+    int ret;
+    do {
+        ret = poll(&pfd, 1, (op & FD_BO_PREP_NOSYNC) ? 0 : -1);
+    } while (ret < 0 && errno == EINTR);
+
+    if (ret < 0)
+        return -errno;
+    if (!ret)
+        return -EBUSY;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+        return -EIO;
+
+    return (pfd.revents & pfd.events) ? 0 : -EIO;
+}
+
 static int
 kgsl_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
 {
-    /* only need to handle implicit sync here which is a NOP for KGSL */
-    return 0;
+    return kgsl_bo_wait_dmabuf(bo, op);
 }
 
 void
@@ -108,7 +136,53 @@ kgsl_bo_map(struct fd_bo *bo)
 
 static int kgsl_bo_dmabuf(struct fd_bo *bo) {
     struct kgsl_bo *kgsl_bo = to_kgsl_bo(bo);
+
+    if (kgsl_bo->bo_type != KGSL_BO_IMPORT || kgsl_bo->import_fd < 0)
+        return -1;
+
     return os_dupfd_cloexec(kgsl_bo->import_fd);
+}
+
+static int
+kgsl_bo_sync_to_gpu(struct fd_bo *bo)
+{
+    /* The legacy GPUOBJ_SYNC path is not implemented consistently by all
+     * Android KGSL kernels.  Try the explicit cache ioctl first; this is the
+     * operation that tells the dma-buf exporter to clean CPU lines for a GPU
+     * consumer. */
+    struct kgsl_gpumem_sync_cache cache = {
+        .gpuaddr = 0,
+        .id = bo->handle,
+        .op = KGSL_GPUMEM_CACHE_FLUSH,
+        .offset = 0,
+        .length = bo->size,
+    };
+    int cache_ret = kgsl_pipe_safe_ioctl(bo->dev->fd,
+                                         IOCTL_KGSL_GPUMEM_SYNC_CACHE,
+                                         &cache);
+
+    struct kgsl_gpuobj_sync_obj sync_obj = {
+        .offset = 0,
+        .length = bo->size,
+        .id = bo->handle,
+        .op = KGSL_GPUMEM_CACHE_FLUSH,
+    };
+    struct kgsl_gpuobj_sync sync = {
+        .objs = (uintptr_t)&sync_obj,
+        .obj_len = sizeof(sync_obj),
+        .count = 1,
+    };
+
+    int obj_ret = kgsl_pipe_safe_ioctl(bo->dev->fd,
+                                       IOCTL_KGSL_GPUOBJ_SYNC, &sync);
+    if (getenv("DMD_VA_LOG"))
+        fprintf(stderr, "kgsl: sync-to-gpu id=%u size=%u cache=%d/%d obj=%d/%d\n",
+                bo->handle, bo->size, cache_ret, cache_ret ? errno : 0,
+                obj_ret, obj_ret ? errno : 0);
+
+    if (cache_ret == 0 || obj_ret == 0)
+        return 0;
+    return obj_ret;
 }
 
 static const struct fd_bo_funcs bo_funcs = {
@@ -120,6 +194,7 @@ static const struct fd_bo_funcs bo_funcs = {
     .cpu_prep = kgsl_bo_cpu_prep,
     .destroy = kgsl_bo_destroy,
     .dmabuf = kgsl_bo_dmabuf,
+    .sync_to_gpu = kgsl_bo_sync_to_gpu,
 };
 
 /* Size is not used by KGSL */
@@ -185,6 +260,28 @@ kgsl_bo_from_dmabuf(struct fd_device *dev, int fd)
     struct kgsl_bo *kgsl_bo = to_kgsl_bo(bo);
     kgsl_bo->bo_type = KGSL_BO_IMPORT;
     kgsl_bo->import_fd = os_dupfd_cloexec(fd);
+
+    /* A dma-buf may have been populated through a cached CPU mapping in
+     * another API (for example the termux-va VA bridge).  KGSL does not
+     * infer that CPU-to-GPU transition from the dma-buf import itself.  Flush
+     * the imported object before the first GPU read, matching Turnip's KGSL
+     * import path.  Keep import successful on kernels which do not implement
+     * GPUOBJ_SYNC; those kernels still retain the historical behaviour. */
+    struct kgsl_gpuobj_sync_obj sync_obj = {
+        .offset = 0,
+        .length = bo->size,
+        .id = bo->handle,
+        .op = KGSL_GPUMEM_CACHE_FLUSH,
+    };
+    struct kgsl_gpuobj_sync sync = {
+        .objs = (uintptr_t)&sync_obj,
+        .obj_len = sizeof(sync_obj),
+        .count = 1,
+    };
+    if (kgsl_pipe_safe_ioctl(dev->fd, IOCTL_KGSL_GPUOBJ_SYNC, &sync) != 0 &&
+        getenv("DMD_VA_LOG"))
+        fprintf(stderr, "kgsl: dma-buf GPU cache sync failed id=%u errno=%d\n",
+                bo->handle, errno);
 
     return bo;
 }

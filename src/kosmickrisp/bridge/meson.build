@@ -24,6 +24,7 @@ if host_machine.system() == 'darwin'
     'mtl_sampler.m',
     'mtl_sync.m',
     'mtl_texture.m',
+    'ns_process_info.m',
   )
 else
   mtl_bridge_files += files(
@@ -41,6 +42,7 @@ else
     'stubs/mtl_sampler.c',
     'stubs/mtl_sync.c',
     'stubs/mtl_texture.c',
+    'stubs/ns_process_info.c',
   )
 endif
 
@@ -48,6 +50,13 @@ mtl_bridge_dependencies = [
   idep_vulkan_lite_runtime_headers,
   idep_vulkan_util
 ]
+
+if host_machine.system() == 'darwin'
+  mtl_bridge_dependencies += dependency(
+    'appleframeworks',
+    modules : ['Foundation']
+  )
+endif
 
 libmtl_bridge = static_library(
   'mtl_bridge',

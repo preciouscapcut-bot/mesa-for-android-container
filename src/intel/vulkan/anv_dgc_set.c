@@ -10,6 +10,24 @@
 
 #include "anv_private.h"
 
+
+enum anv_dgc_stage
+anv_mesa_stage_to_dgc_stage(mesa_shader_stage stage)
+{
+   static const enum anv_dgc_stage stages[] = {
+      [MESA_SHADER_VERTEX] = ANV_DGC_STAGE_VERTEX,
+      [MESA_SHADER_TESS_CTRL] = ANV_DGC_STAGE_TESS_CTRL,
+      [MESA_SHADER_TESS_EVAL] = ANV_DGC_STAGE_TESS_EVAL,
+      [MESA_SHADER_GEOMETRY]  = ANV_DGC_STAGE_GEOMETRY,
+      [MESA_SHADER_FRAGMENT]  = ANV_DGC_STAGE_FRAGMENT,
+      [MESA_SHADER_MESH]      = ANV_DGC_STAGE_MESH,
+      [MESA_SHADER_TASK]      = ANV_DGC_STAGE_TASK,
+      [MESA_SHADER_COMPUTE]   = ANV_DGC_STAGE_COMPUTE,
+   };
+   assert(stage < ARRAY_SIZE(stages));
+   return stages[stage];
+}
+
 enum anv_dgc_stage
 anv_vk_stage_to_dgc_stage(VkShaderStageFlags vk_stage)
 {
@@ -69,12 +87,14 @@ anv_write_gfx_indirect_descriptor(struct anv_device *device,
    assert(descriptor->final_commands_size <= sizeof(descriptor->final_commands));
 
    if (device->info->ver == 9) {
-      const struct brw_vs_prog_data *vs_prog_data = get_gfx_vs_prog_data(gfx);
+      assert(gfx->shaders[MESA_SHADER_VERTEX] != NULL);
+      const struct intel_shader_info *info =
+         &gfx->shaders[MESA_SHADER_VERTEX]->bin->info;
 
       descriptor->draw_params =
-         ((vs_prog_data->uses_firstvertex || vs_prog_data->uses_baseinstance) ?
+         ((info->vs.uses_firstvertex || info->vs.uses_baseinstance) ?
           ANV_DGC_DRAW_PARAM_BASE_INSTANCE_VERTEX : 0) |
-         (vs_prog_data->uses_drawid ? ANV_DGC_DRAW_PARAM_DRAW_ID : 0);
+         (info->vs.uses_drawid ? ANV_DGC_DRAW_PARAM_DRAW_ID : 0);
    }
 
    anv_foreach_vk_stage(vk_stage, ANV_GRAPHICS_STAGE_BITS) {
@@ -86,21 +106,18 @@ anv_write_gfx_indirect_descriptor(struct anv_device *device,
          continue;
       }
 
-      const struct anv_pipeline_bind_map *bind_map =
-         &gfx->shaders[stage]->bind_map;
-      if ((bind_map->push_ranges[0].length == 0 ||
-           bind_map->push_ranges[0].set != ANV_DESCRIPTOR_SET_PUSH_CONSTANTS) &&
-          bind_map->inline_dwords_count == 0) {
+      if (!anv_dgc_shader_needs_push_commands(gfx->shaders[stage])) {
          descriptor->push_constants.stages[gen_stage] = empty_push;
          continue;
       }
 
+      const struct anv_pipeline_bind_map *bind_map =
+         &gfx->shaders[stage]->bind_map;
       if (stage == MESA_SHADER_MESH &&
           intel_needs_workaround(device->info, 18019110168)) {
-         const struct brw_mesh_prog_data *mesh_prog_data = get_gfx_mesh_prog_data(gfx);
          descriptor->wa_18019110168_remapping_table_offset =
             gfx->shaders[MESA_SHADER_MESH]->kernel.offset +
-            mesh_prog_data->wa_18019110168_mapping_offset;
+            gfx->shaders[MESA_SHADER_MESH]->bin->info.mesh.wa_18019110168_mapping_offset;
       }
 
       if (stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
@@ -121,6 +138,7 @@ anv_write_gfx_indirect_descriptor(struct anv_device *device,
              * see.
              */
             assert(range->set == ANV_DESCRIPTOR_SET_PUSH_CONSTANTS ||
+                   range->set == ANV_DESCRIPTOR_SET_PUSH_POINTER ||
                    range->set == ANV_DESCRIPTOR_SET_DESCRIPTORS ||
                    range->set == ANV_DESCRIPTOR_SET_NULL ||
                    range->set == ANV_DESCRIPTOR_SET_PER_PRIM_PADDING);
@@ -128,10 +146,10 @@ anv_write_gfx_indirect_descriptor(struct anv_device *device,
             struct anv_dgc_push_stage_slot *slot =
                &descriptor->push_constants.stages[gen_stage].legacy.slots[i];
 
-            slot->push_data_size = 32 * range->length;
-
+            slot->push_data_index = range->index;
             slot->push_data_offset = 32 * range->start;
-            slot->type = ANV_DGC_PUSH_SLOT_TYPE_PUSH_CONSTANTS;
+            slot->push_data_size = 32 * range->length;
+            slot->set = range->set;
             descriptor->push_constants.stages[gen_stage].legacy.n_slots++;
          }
       }
@@ -147,20 +165,18 @@ write_cs_set_entry(struct anv_device *device,
    struct anv_dgc_cs_descriptor descriptor;
    anv_genX(device->info, write_cs_descriptor)(&descriptor, device, shader);
 
-   const struct brw_cs_prog_data *prog_data =
-      brw_cs_prog_data_const(shader->prog_data);
-
    if (device->info->verx10 < 125)
       anv_reloc_list_append(&indirect_set->relocs, &shader->relocs);
 
    memcpy(indirect_set->bo->map + entry * indirect_set->stride,
           &descriptor, sizeof(descriptor));
 
-   indirect_set->uses_systolic |= prog_data->uses_systolic;
+   indirect_set->uses_systolic |=
+      shader->bin->info.wg.uses_systolic;
    indirect_set->max_scratch = MAX2(indirect_set->max_scratch,
-                                    prog_data->base.total_scratch);
+                                    shader->bin->info.total_scratch);
    indirect_set->max_ray_queries = MAX2(indirect_set->max_ray_queries,
-                                        shader->prog_data->ray_queries);
+                                        shader->bin->info.ray_queries);
 }
 
 static void

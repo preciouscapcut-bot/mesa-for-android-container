@@ -7,19 +7,22 @@
  */
 
 #include "util/bitset.h"
+#include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "util/sparse_bitset.h"
 #include "util/u_dynarray.h"
 #include "util/u_qsort.h"
 #include "util/u_worklist.h"
 #include "jay_builder.h"
+#include "jay_builder_opcodes.h"
 #include "jay_ir.h"
 #include "jay_opcodes.h"
 #include "jay_private.h"
 
 /*
- * An implementation of "Register Spilling and Live-Range Splitting for SSA-Form
- * Programs" by Braun and Hack.
+ * Adapted from of "Register Spilling and Live-Range Splitting for SSA-Form
+ * Programs" by Braun and Hack and "Simple and Efficient Construction of Static
+ * Single Assignment Form" by Braun et al.
  *
  * Next-use distances are logically in ℤ ∪ {∞}, modelled as saturating uint32
  * and referred to as dist_t. Within a block, next-use data is dense. At block
@@ -99,30 +102,35 @@ inst_cycles(const jay_inst *I)
 }
 
 struct spill_block {
-   /* W set at the start/end of the block, see spill_ctx::W */
-   struct u_sparse_bitset W_in, W_out;
+   /* W set at the block end or (for loop headers) start, see spill_ctx::W */
+   struct u_sparse_bitset W_out, W_in;
 
    /* Next-use maps at the start/end of the block */
    struct util_dynarray next_use_in, next_use_out;
 
    /* Estimated cycle count of the block */
    uint32_t cycles;
+
+   /* Map of 32-bit indices to remapped 32-bit indices */
+   struct hash_table_u64 *remap;
+
+   /* Active lane byte offset for UGPR fills. */
+   jay_def active_lane_x4;
 };
 
 struct spill_ctx {
    jay_function *func;
 
-   /* Register file being spilled */
-   enum jay_file file;
+   /* Register file being spilled, its associated control flow graph and the
+    * register file we spill to.
+    */
+   enum jay_file file, cfg, target;
 
    /* Set of values whose file equals file */
    BITSET_WORD *in_file;
 
    /* Set of values currently available in the register file */
    struct u_sparse_bitset W;
-
-   /* During coupling calculation, phis defined along the given edge. */
-   struct u_sparse_bitset phi_set;
 
    /* |W| = Current register pressure */
    unsigned nW;
@@ -159,21 +167,42 @@ struct spill_ctx {
    struct util_dynarray next_ip;
 };
 
-static inline jay_def
-jay_def_spilled(struct spill_ctx *ctx, jay_def idx)
+static uint32_t
+lookup_remap(struct hash_table_u64 *remap, unsigned node)
 {
-   assert(idx.file == ctx->file);
-   idx.file = ctx->file == UGPR ? GPR : MEM;
-   idx._payload = jay_base_index(idx) + ctx->n;
-   return idx;
+   return (uintptr_t) _mesa_hash_table_u64_search(remap, node);
+}
+
+static void
+remap_inst(struct spill_ctx *ctx, struct hash_table_u64 *remap, jay_inst *I)
+{
+   jay_foreach_src(I, s) {
+      if (I->src[s].file == ctx->file) {
+         jay_foreach_index(I->src[s], c, index) {
+            uint32_t new_idx = lookup_remap(remap, index);
+            if (new_idx) {
+               jay_builder b = jay_init_builder(ctx->func, jay_before_inst(I));
+               jay_insert_channel_index(&b, &I->src[s], c, new_idx);
+            }
+         }
+      }
+   }
+}
+
+static inline jay_def
+jay_def_spilled(struct spill_ctx *ctx, unsigned index)
+{
+   return jay_scalar(ctx->target, 32, index + ctx->n);
 }
 
 static bool
 can_remat(jay_inst *I)
 {
-   return ((I->op == JAY_OPCODE_MOV && jay_is_imm(I->src[0])) ||
-           (I->op == JAY_OPCODE_MOV_IMM64)) &&
-          !jay_uses_flag(I);
+   return (I->op == JAY_OPCODE_MOV &&
+           jay_is_imm(I->src[0]) &&
+           !jay_uses_flag(I) &&
+           jay_num_values(I->dst) == 1) ||
+          I->op == JAY_OPCODE_UNDEF;
 }
 
 static void
@@ -186,8 +215,8 @@ ensure_spilled(struct spill_ctx *ctx, unsigned node)
 
       if (!BITSET_TEST(ctx->remat, node)) {
          jay_builder b = jay_init_builder(ctx->func, cursor);
-         jay_def idx = jay_scalar(ctx->file, node);
-         jay_MOV(&b, jay_def_spilled(ctx, idx), idx);
+         jay_MOV(&b, jay_def_spilled(ctx, node),
+                 jay_scalar(ctx->file, 32, node));
       }
 
       ctx->spill_block[node] = NULL;
@@ -201,20 +230,54 @@ insert_reload(struct spill_ctx *ctx,
               unsigned node)
 {
    jay_builder b = jay_init_builder(ctx->func, cursor);
-   jay_def idx = jay_scalar(ctx->file, node);
+   jay_def new_def = jay_alloc_def(&b, ctx->file, 32, 1);
 
-   /* Reloading breaks SSA, but jay_repair_ssa will repair */
    if (BITSET_TEST(ctx->remat, node)) {
       jay_inst *I = ctx->defs[node];
       assert(can_remat(I));
 
       jay_inst *clone = jay_clone_inst(&b, I, I->num_srcs);
-      clone->dst = idx;
+      clone->dst = new_def;
       jay_builder_insert(&b, clone);
    } else {
       ensure_spilled(ctx, node);
-      jay_MOV(&b, idx, jay_def_spilled(ctx, idx));
+      jay_def spilled = jay_def_spilled(ctx, node);
+
+      if (ctx->file == UGPR) {
+         struct spill_block *sb = &ctx->blocks[block->index];
+         /*
+          * Most of the time no actual shuffles are needed so we're lazy
+          * initializing active_lane_x4. The initialization is required
+          * per-block since we need an active lane.
+          */
+         bool initialize = jay_is_null(sb->active_lane_x4);
+         if (initialize)
+            sb->active_lane_x4 = jay_alloc_def(&b, UGPR, 32, 1);
+
+         jay_SHUFFLE(&b, JAY_TYPE_U32, new_def, spilled, sb->active_lane_x4);
+
+         if (initialize) {
+            jay_builder init =
+               jay_init_builder(ctx->func, jay_before_block(block));
+            jay_def ballot = jay_alloc_def(&init, FLAG, 32, 1);
+            jay_def lane = jay_alloc_def(&init, UGPR, 32, 1);
+
+            jay_inst *mov = jay_MOV(&init, jay_null(), 1);
+            jay_set_conditional_mod(&init, mov, ballot, GEN_CONDITION_NE);
+            mov->zero_inactive = true;
+            jay_FBL(&init, lane, ballot);
+
+            jay_SHL(&init, JAY_TYPE_U32, sb->active_lane_x4, lane, 2);
+         }
+      } else {
+         jay_inst *I = jay_MOV(&b, new_def, spilled);
+         if (ctx->file == FLAG)
+            I->type = jay_flag_type(ctx->func);
+      }
    }
+
+   _mesa_hash_table_u64_insert(ctx->blocks[block->index].remap, node,
+                               (void *) (uintptr_t) jay_index(new_def));
 }
 
 /* Insert into the register file */
@@ -274,7 +337,7 @@ static ATTRIBUTE_NOINLINE void
 limit(struct spill_ctx *ctx, jay_inst *I, unsigned m)
 {
    while (ctx->nW > m) {
-      int best_score = INT32_MIN, best_i = 0;
+      int best_score = INT32_MIN, best_i = -1;
 
       U_SPARSE_BITSET_FOREACH_SET(&ctx->W, i) {
          assert(ctx->next_uses[i] != DIST_INFINITY && "live in W");
@@ -289,59 +352,53 @@ limit(struct spill_ctx *ctx, jay_inst *I, unsigned m)
          }
       }
 
+      assert(best_i >= 0 && "must find something");
       remove_W(ctx, best_i);
    }
 }
 
 /*
- * Insert coupling code on block boundaries. For phis, we require sources and
- * destination files to match (ensuring correct pressure calculations). For
- * anything else live-in, we require fills to match the assumed register file W.
+ * Insert fills along edges for values in the successor's register file W absent
+ * in the predecessor (excluding phis defined in the successor).
+ *
+ * For phis in the successor, we require sources and destination files to match
+ * (ensuring correct pressure calculations). Insert spills/reloads accordingly.
  */
 static ATTRIBUTE_NOINLINE void
-insert_coupling_code(struct spill_ctx *ctx, jay_block *pred, jay_block *succ)
+reload_preds(struct spill_ctx *ctx, struct u_sparse_bitset *W, jay_block *succ)
 {
-   struct spill_block *sp = &ctx->blocks[pred->index];
-   struct spill_block *ss = &ctx->blocks[succ->index];
-
-   /* Insert spills/fills at phi sources to match their destination */
-   jay_foreach_phi_src_in_block(pred, phi_src) {
-      jay_inst *phi_dst = ctx->defs[jay_phi_src_index(phi_src)];
-      unsigned src = jay_index(phi_src->src[0]);
-
-      if (phi_src->src[0].file == ctx->file && phi_dst->dst.file != ctx->file) {
-         ensure_spilled(ctx, src);
-         assert(!BITSET_TEST(ctx->remat, jay_index(phi_src->src[0])));
-
-         /* Use the spilled version */
-         phi_src->src[0] = jay_def_spilled(ctx, phi_src->src[0]);
-         jay_set_phi_src_index(phi_src, jay_index(phi_dst->dst));
-      } else if (phi_src->src[0].file == ctx->file &&
-                 phi_dst->dst.file == ctx->file &&
-                 !u_sparse_bitset_test(&sp->W_out, src)) {
-
-         /* Fill the phi source in the predecessor */
-         jay_block *reload_block = jay_edge_to_block(pred, succ, ctx->file);
-         insert_reload(ctx, reload_block, jay_along_edge(pred, succ, ctx->file),
-                       src);
+   jay_foreach_predecessor(succ, pred, ctx->cfg) {
+      U_SPARSE_BITSET_FOREACH_SET(W, v) {
+         if (u_sparse_bitset_test(&succ->live_in, v)) {
+            if (!u_sparse_bitset_test(&ctx->blocks[(*pred)->index].W_out, v)) {
+               insert_reload(ctx, jay_edge_to_block(*pred, succ, ctx->cfg),
+                             jay_along_edge(*pred, succ, ctx->cfg), v);
+            }
+         }
       }
-   }
 
-   jay_foreach_phi_dst_in_block(succ, phi) {
-      u_sparse_bitset_set(&ctx->phi_set, jay_index(phi->dst));
-   }
+      jay_foreach_phi_src_in_block(*pred, src) {
+         assert(jay_phi_src_index(src) < ctx->n);
+         if (src->src[0].file == ctx->file) {
+            unsigned src_idx = jay_index(src->src[0]);
+            assert(src_idx < ctx->n);
 
-   /* Variables in W at the start of succ must be defined along the edge.
-    * If not live at the end of the predecessor (and it's not a phi defined in
-    * the successor), insert a reload.
-    */
-   U_SPARSE_BITSET_FOREACH_SET(&ss->W_in, v) {
-      if (!u_sparse_bitset_test(&sp->W_out, v) &&
-          !u_sparse_bitset_test(&ctx->phi_set, v)) {
+            if (!u_sparse_bitset_test(W, jay_phi_src_index(src))) {
+               ensure_spilled(ctx, src_idx);
+               assert(!BITSET_TEST(ctx->remat, src_idx));
 
-         jay_block *reload_block = jay_edge_to_block(pred, succ, ctx->file);
-         insert_reload(ctx, reload_block, jay_along_edge(pred, succ, ctx->file),
-                       v);
+               /* Use the spilled version */
+               src->src[0] = jay_def_spilled(ctx, src_idx);
+               jay_set_phi_src_index(src, ctx->n + jay_phi_src_index(src));
+            } else if (!u_sparse_bitset_test(&ctx->blocks[(*pred)->index].W_out,
+                                             src_idx)) {
+               /* Fill the phi source in the predecessor */
+               insert_reload(ctx, jay_edge_to_block(*pred, succ, ctx->cfg),
+                             jay_along_edge(*pred, succ, ctx->cfg), src_idx);
+            }
+
+            remap_inst(ctx, ctx->blocks[(*pred)->index].remap, src);
+         }
       }
    }
 }
@@ -387,9 +444,20 @@ populate_local_next_use(struct spill_ctx *ctx, jay_block *block)
          }
       }
 
+      if (I->cond_flag.file == ctx->file) {
+         jay_foreach_index_rev(I->cond_flag, _, v) {
+            assert(v < ctx->n);
+            util_dynarray_append(&ctx->next_ip, lookup_next_use(ctx, v));
+         }
+      }
+
       if (I->dst.file == ctx->file) {
          jay_foreach_index_rev(I->dst, _, v) {
-            util_dynarray_append(&ctx->next_ip, lookup_next_use(ctx, v));
+            if (v < ctx->n) {
+               util_dynarray_append(&ctx->next_ip, lookup_next_use(ctx, v));
+            } else {
+               assert(I->op == JAY_OPCODE_PHI_DST);
+            }
          }
       }
    }
@@ -418,14 +486,17 @@ min_algorithm(struct spill_ctx *ctx,
        * Phi sources are handled later.
        */
       if (I->op == JAY_OPCODE_PHI_DST) {
-         if (I->dst.file == ctx->file) {
-            if (!u_sparse_bitset_test(&ctx->W, jay_index(I->dst))) {
-               ctx->spill_block[jay_index(I->dst)] = NULL;
-               I->dst = jay_def_spilled(ctx, I->dst);
+         if (jay_index(I->dst) < ctx->n) {
+            if (I->dst.file == ctx->file) {
+               if (!u_sparse_bitset_test(&ctx->W, jay_index(I->dst))) {
+                  ctx->spill_block[jay_index(I->dst)] = NULL;
+                  I->dst = jay_def_spilled(ctx, jay_index(I->dst));
+                  I->uniform = jay_is_uniform(I->dst);
+               }
             }
-         }
 
-         ctx->ip += inst_cycles(I);
+            ctx->ip += inst_cycles(I);
+         }
          continue;
       } else if (I->op == JAY_OPCODE_PHI_SRC) {
          break;
@@ -446,11 +517,14 @@ min_algorithm(struct spill_ctx *ctx,
 
       /* Limit W to make space for the operands. */
       limit(ctx, I,
-            ctx->k - (I->dst.file == ctx->file ? jay_num_values(I->dst) : 0));
+            ctx->k -
+               (I->dst.file == ctx->file ? jay_num_values(I->dst) : 0) -
+               (I->cond_flag.file == ctx->file ? jay_num_values(I->cond_flag) :
+                                                 0));
 
       /* Add destinations to the register file */
-      if (I->dst.file == ctx->file) {
-         jay_foreach_index(I->dst, _, index) {
+      jay_foreach_dst_index(I, dst, index) {
+         if (dst.file == ctx->file) {
             assert(next_use_cursor >= 1);
             ctx->next_uses[index] = next_ips[--next_use_cursor];
 
@@ -483,16 +557,16 @@ min_algorithm(struct spill_ctx *ctx,
          insert_reload(ctx, block, jay_before_inst(I), R[i]);
       }
 
+      remap_inst(ctx, ctx->blocks[block->index].remap, I);
       ctx->ip += inst_cycles(I);
 
       if (jay_debug & JAY_DBG_PRINTDEMAND) {
-         printf("(SP) %u: ", ctx->nW);
-         jay_print_inst(stdout, I);
+         fprintf(stderr, "(SP) %u: ", ctx->nW);
+         jay_print_inst(stderr, ctx->func, I);
       }
    }
 
    assert(next_use_cursor == 0 && "exactly sized");
-
    u_sparse_bitset_dup(&sb->W_out, &ctx->W);
 }
 
@@ -513,7 +587,7 @@ compute_w_entry_loop_header(struct spill_ctx *ctx, jay_block *block)
 
    jay_foreach_phi_dst_in_block(block, I) {
       if (I->dst.file == ctx->file) {
-         ctx->candidates[j++] = (struct next_use) {
+         ctx->candidates[j++] = (struct next_use){
             .index = jay_index(I->dst),
             .dist = ctx->next_uses[jay_index(I->dst)],
          };
@@ -539,29 +613,33 @@ compute_w_entry(struct spill_ctx *ctx, jay_block *block)
 {
    unsigned j = 0;
 
-   /* Variables that are in all predecessors are assumed in W_entry. Phis and
-    * variables in some predecessors are scored by next-use.
+   /* Variables that are in all predecessors are assumed in W_entry. Phis are
+    * scored by next-use. Unlike the paper, variables in only some predecessors
+    * are dropped, implementing an ACO-style "lazy reloading" which appears to
+    * have advantages for divergent control flow.
     */
    U_SPARSE_BITSET_FOREACH_SET(&ctx->N, i) {
-      bool all = true, any = false;
+      bool all = true;
 
-      jay_foreach_predecessor(block, P, ctx->file) {
-         bool in = u_sparse_bitset_test(&ctx->blocks[(*P)->index].W_out, i);
-         all &= in;
-         any |= in;
+      jay_foreach_predecessor(block, P, ctx->cfg) {
+         all &= u_sparse_bitset_test(&ctx->blocks[(*P)->index].W_out, i);
+
+         /* When spilling UGPRs/flags, consider only values that have never been
+          * spilled nor remapped and therefore will not insert phi instructions.
+          * That ensures correctness despite critical edges in the physical CFG.
+          */
+         all &= ctx->file == GPR ||
+                !_mesa_hash_table_u64_search(ctx->blocks[(*P)->index].remap, i);
       }
 
       if (all) {
          insert_W(ctx, i);
-      } else if (any) {
-         ctx->candidates[j++] =
-            (struct next_use) { .index = i, .dist = ctx->next_uses[i] };
       }
    }
 
    jay_foreach_phi_dst_in_block(block, I) {
       if (I->dst.file == ctx->file) {
-         ctx->candidates[j++] = (struct next_use) {
+         ctx->candidates[j++] = (struct next_use){
             .index = jay_index(I->dst),
             .dist = ctx->next_uses[jay_index(I->dst)],
          };
@@ -622,7 +700,7 @@ global_next_use_distances(struct spill_ctx *ctx, void *memctx)
          }
 
          /* Record defs */
-         jay_foreach_index(I->dst, _, index) {
+         jay_foreach_dst_index(I, _, index) {
             u_sparse_bitset_set(&ctx->W, index);
          }
 
@@ -638,10 +716,9 @@ global_next_use_distances(struct spill_ctx *ctx, void *memctx)
       }
 
       /* Propagate successor live-in to pred live-out, joining with min */
-      jay_foreach_predecessor(block, pred, ctx->file) {
+      jay_foreach_predecessor(block, pred, ctx->cfg) {
          if (minimum_next_uses(&ctx->blocks[(*pred)->index].next_use_out,
-                               &sb->next_use_in, ctx->next_uses,
-                               &ctx->phi_set)) {
+                               &sb->next_use_in, ctx->next_uses, &ctx->N)) {
             jay_worklist_push_tail(&worklist, *pred);
          }
       }
@@ -670,9 +747,9 @@ global_next_use_distances(struct spill_ctx *ctx, void *memctx)
             u_sparse_bitset_set(&ctx->W, it->index);
          }
 
-         U_SPARSE_BITSET_FOREACH_SET(live, i) {
-            if (BITSET_TEST(ctx->in_file, i)) {
-               assert(u_sparse_bitset_test(&ctx->W, i));
+         U_SPARSE_BITSET_FOREACH_SET(live, it) {
+            if (BITSET_TEST(ctx->in_file, it)) {
+               assert(u_sparse_bitset_test(&ctx->W, it));
             }
          }
       }
@@ -680,25 +757,70 @@ global_next_use_distances(struct spill_ctx *ctx, void *memctx)
 #endif
 }
 
-void
-jay_spill(jay_function *func, enum jay_file file, unsigned k)
+static void
+add_phi(struct spill_ctx *ctx,
+        jay_block *succ,
+        uint32_t node,
+        struct hash_table_u64 *out_remap)
 {
+   int32_t remapped = -1;
+   bool trivial = true;
+
+   jay_foreach_predecessor(succ, pred, ctx->cfg) {
+      int32_t v = lookup_remap(ctx->blocks[(*pred)->index].remap, node);
+      trivial &= remapped < 0 || remapped == v || (v == 0 && succ->loop_header);
+      remapped = MAX2(remapped, v);
+   }
+
+   if (!trivial) {
+      /* If the value differs across predecessors, insert a phi for it. */
+      jay_builder b = jay_init_builder(ctx->func, jay_before_block(succ));
+      jay_def def = jay_alloc_def(&b, ctx->file, 32, 1);
+      jay_PHI_DST(&b, ctx->file == FLAG ? JAY_TYPE_U1 : JAY_TYPE_U32, def);
+      remapped = jay_index(def);
+
+      jay_foreach_predecessor(succ, pred, ctx->cfg) {
+         b.cursor = jay_after_block_logical(*pred);
+
+         uint32_t src = lookup_remap(ctx->blocks[(*pred)->index].remap, node);
+         jay_PHI_SRC_u32(&b, jay_scalar(ctx->file, 32, src ? src : node),
+                         remapped);
+      }
+   }
+
+   if (remapped) {
+      _mesa_hash_table_u64_insert(out_remap, node,
+                                  (void *) (uintptr_t) remapped);
+   }
+}
+
+void
+jay_spill(jay_function *f, enum jay_file file, enum jay_file target, unsigned l)
+{
+   /* If the demand is already below the limit, there's nothing to spill */
+   if (f->demand[file] <= l) {
+      return;
+   }
+
+   /* insert_reload needs a UGPR temporary */
+   unsigned k = l - ((file == UGPR) ? 1 : 0);
+
    void *memctx = ralloc_context(NULL);
    void *linctx = linear_context(memctx);
-   struct spill_ctx ctx = { .func = func, .k = k };
+   struct spill_ctx ctx = { .func = f, .k = k, .target = target };
 
-   ctx.n = func->ssa_alloc;
+   ctx.n = f->ssa_alloc;
    ctx.file = file;
+   ctx.cfg = file == GPR ? GPR : UGPR;
    ctx.in_file = BITSET_LINEAR_ZALLOC(linctx, ctx.n);
    ctx.remat = BITSET_LINEAR_ZALLOC(linctx, ctx.n);
    ctx.defs = linear_zalloc_array(linctx, jay_inst *, ctx.n);
    ctx.spill_block = linear_zalloc_array(linctx, jay_block *, ctx.n);
    ctx.next_uses = linear_alloc_array(linctx, dist_t, ctx.n);
    ctx.candidates = linear_alloc_array(linctx, struct next_use, ctx.n);
-   ctx.blocks =
-      linear_zalloc_array(linctx, struct spill_block, func->num_blocks);
+   ctx.blocks = linear_zalloc_array(linctx, struct spill_block, f->num_blocks);
 
-   jay_foreach_inst_in_func(func, block, I) {
+   jay_foreach_inst_in_func(f, block, I) {
       jay_foreach_dst_index(I, dst, idx) {
          ctx.defs[idx] = I;
          ctx.spill_block[idx] = block;
@@ -706,32 +828,33 @@ jay_spill(jay_function *func, enum jay_file file, unsigned k)
          if (can_remat(I)) {
             BITSET_SET(ctx.remat, idx);
          }
-      }
 
-      if (I->dst.file == file) {
-         BITSET_SET_COUNT(ctx.in_file, jay_base_index(I->dst),
-                          jay_num_values(I->dst));
+         if (dst.file == file) {
+            BITSET_SET(ctx.in_file, idx);
+         }
       }
    }
 
    /* Don't remat phi sources since it ends up worse in practice */
-   jay_foreach_block(func, block) {
+   jay_foreach_block(f, block) {
       jay_foreach_phi_src_in_block(block, phi) {
          BITSET_CLEAR(ctx.remat, jay_index(phi->src[0]));
       }
+
+      ctx.blocks[block->index].remap = _mesa_hash_table_u64_create(memctx);
+      ctx.blocks[block->index].active_lane_x4 = jay_null();
    }
 
    u_sparse_bitset_init(&ctx.W, ctx.n, memctx);
    u_sparse_bitset_init(&ctx.N, ctx.n, memctx);
-   u_sparse_bitset_init(&ctx.phi_set, ctx.n, memctx);
    util_dynarray_init(&ctx.next_ip, memctx);
 
    global_next_use_distances(&ctx, memctx);
 
    /* Reserve a memory variable for every regular variable */
-   func->ssa_alloc *= 2;
+   f->ssa_alloc *= 2;
 
-   jay_foreach_block(func, block) {
+   jay_foreach_block(f, block) {
       ctx.nW = 0;
       ctx.ip = 0;
 
@@ -749,7 +872,7 @@ jay_spill(jay_function *func, enum jay_file file, unsigned k)
        * next_use_in set but are accounted for when computing W_entry.
        */
       jay_foreach_phi_dst_in_block(block, I) {
-         if (I->dst.file == GPR) {
+         if (I->dst.file == file && jay_index(I->dst) < ctx.n) {
             assert(nu_cursor >= 1);
             ctx.next_uses[jay_index(I->dst)] = next_ips[--nu_cursor];
             u_sparse_bitset_set(&ctx.N, jay_index(I->dst));
@@ -758,30 +881,78 @@ jay_spill(jay_function *func, enum jay_file file, unsigned k)
 
       if (block->loop_header) {
          compute_w_entry_loop_header(&ctx, block);
-      } else if (jay_num_predecessors(block, GPR) /* skip start blocks */) {
+         u_sparse_bitset_dup(&sb->W_in, &ctx.W);
+      } else if (jay_num_predecessors(block, file) /* skip start blocks */) {
          compute_w_entry(&ctx, block);
+         reload_preds(&ctx, &ctx.W, block);
+
+         U_SPARSE_BITSET_FOREACH_SET(&ctx.W, idx) {
+            add_phi(&ctx, block, idx, ctx.blocks[block->index].remap);
+         }
       }
 
       assert(ctx.nW <= ctx.k && "invariant");
-      u_sparse_bitset_dup(&sb->W_in, &ctx.W);
-
       min_algorithm(&ctx, block, sb, next_ips, nu_cursor);
-   }
 
-   /* Now that all blocks are processed separately, stitch it together */
-   jay_foreach_block(func, block) {
-      jay_foreach_predecessor(block, pred, file) {
-         u_sparse_bitset_clear_all(&ctx.phi_set);
-         insert_coupling_code(&ctx, *pred, block);
+      /* Handle loop back edges */
+      struct jay_block *loop_head =
+         *util_dynarray_element(jay_successors(block, GPR), jay_block *, 0);
+
+      if ((loop_head && loop_head->loop_header) &&
+          loop_head->index < block->index) {
+         reload_preds(&ctx, &ctx.blocks[loop_head->index].W_in, loop_head);
+
+         struct hash_table_u64 *remap = _mesa_hash_table_u64_create(memctx);
+         U_SPARSE_BITSET_FOREACH_SET(&ctx.blocks[loop_head->index].W_in, idx) {
+            if (u_sparse_bitset_test(&loop_head->live_in, idx)) {
+               add_phi(&ctx, loop_head, idx, remap);
+            }
+         }
+
+         jay_foreach_block_from(f, loop_head, inside) {
+            bool is_break_block = true;
+            jay_foreach_successor(inside, succ, file) {
+               is_break_block &= (*succ)->index > block->index;
+            }
+
+            /* Remap to use our phis inside the loop */
+            jay_foreach_inst_in_block(inside, I) {
+               if (!(I->op == JAY_OPCODE_PHI_SRC && is_break_block)) {
+                  remap_inst(&ctx, remap, I);
+               }
+            }
+
+            /* Propagate outside the loop as necessary */
+            hash_table_u64_foreach(remap, ent) {
+               struct hash_table_u64 *ht = ctx.blocks[inside->index].remap;
+
+               if (!_mesa_hash_table_u64_search(ht, ent.key)) {
+                  _mesa_hash_table_u64_insert(ht, ent.key, ent.data);
+               }
+            }
+
+            if (inside == block) {
+               break;
+            }
+         }
       }
    }
 
    ralloc_free(memctx);
 
-   /* Spilling breaks SSA, so we need to repair before validating */
-   jay_repair_ssa(func);
-   jay_validate(func->shader, "Spilling");
+   /* We've inserted invalid dead phis, clean them up. */
+   jay_opt_dead_code(f->shader);
+   jay_validate(f->shader, "spill");
 
-   /* Remat can introduce dead code */
-   jay_opt_dead_code(func->shader);
+   /* ...and finally recalculate demands for the caller */
+   jay_compute_liveness(f);
+   jay_calculate_last_use(f);
+   jay_calculate_register_demands(f);
+
+   if (f->demand[file] > l) {
+      fprintf(stderr, "file %u limit %u but demand %u\n", file, k,
+              f->demand[file]);
+      fflush(stderr);
+      UNREACHABLE("spiller bug");
+   }
 }

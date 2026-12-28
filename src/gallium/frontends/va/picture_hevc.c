@@ -59,6 +59,9 @@ static void vlVaSortRefPicSet(vlVaContext *context, uint8_t *refs, uint8_t num_r
 void vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *buf)
 {
    VAPictureParameterBufferHEVC *hevc = buf->data;
+   VAPictureParameterBufferHEVCExtension *ext = NULL;
+   if (buf->size >= sizeof(VAPictureParameterBufferHEVCExtension))
+      ext = (VAPictureParameterBufferHEVCExtension*)hevc;
    unsigned i;
 
    assert(buf->size >= sizeof(VAPictureParameterBufferHEVC) && buf->num_elements == 1);
@@ -115,6 +118,24 @@ void vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context,
       hevc->slice_parsing_fields.bits.sps_temporal_mvp_enabled_flag;
    context->desc.h265.pps->sps->strong_intra_smoothing_enabled_flag =
       hevc->pic_fields.bits.strong_intra_smoothing_enabled_flag;
+   if (ext) {
+      context->desc.h265.pps->sps->transform_skip_rotation_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.transform_skip_rotation_enabled_flag;
+      context->desc.h265.pps->sps->transform_skip_context_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.transform_skip_context_enabled_flag;
+      context->desc.h265.pps->sps->implicit_rdpcm_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.implicit_rdpcm_enabled_flag;
+      context->desc.h265.pps->sps->explicit_rdpcm_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.explicit_rdpcm_enabled_flag;
+      context->desc.h265.pps->sps->intra_smoothing_disabled_flag =
+         ext->rext.range_extension_pic_fields.bits.intra_smoothing_disabled_flag;
+      context->desc.h265.pps->sps->high_precision_offsets_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.high_precision_offsets_enabled_flag;
+      context->desc.h265.pps->sps->persistent_rice_adaptation_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.persistent_rice_adaptation_enabled_flag;
+      context->desc.h265.pps->sps->cabac_bypass_alignment_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.cabac_bypass_alignment_enabled_flag;
+   }
 
    context->desc.h265.pps->dependent_slice_segments_enabled_flag =
       hevc->slice_parsing_fields.bits.dependent_slice_segments_enabled_flag;
@@ -172,6 +193,26 @@ void vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context,
       hevc->log2_parallel_merge_level_minus2;
    context->desc.h265.pps->slice_segment_header_extension_present_flag =
       hevc->slice_parsing_fields.bits.slice_segment_header_extension_present_flag;
+   if (ext) {
+      context->desc.h265.pps->log2_max_transform_skip_block_size_minus2 =
+         ext->rext.log2_max_transform_skip_block_size_minus2;
+      context->desc.h265.pps->cross_component_prediction_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.cross_component_prediction_enabled_flag;
+      context->desc.h265.pps->chroma_qp_offset_list_enabled_flag =
+         ext->rext.range_extension_pic_fields.bits.chroma_qp_offset_list_enabled_flag;
+      context->desc.h265.pps->diff_cu_chroma_qp_offset_depth =
+         ext->rext.diff_cu_chroma_qp_offset_depth;
+      context->desc.h265.pps->chroma_qp_offset_list_len_minus1 =
+         ext->rext.chroma_qp_offset_list_len_minus1;
+      for (i = 0; i < 6; i++) {
+         context->desc.h265.pps->cb_qp_offset_list[i] = ext->rext.cb_qp_offset_list[i];
+         context->desc.h265.pps->cr_qp_offset_list[i] = ext->rext.cr_qp_offset_list[i];
+      }
+      context->desc.h265.pps->log2_sao_offset_scale_luma =
+         ext->rext.log2_sao_offset_scale_luma;
+      context->desc.h265.pps->log2_sao_offset_scale_chroma =
+         ext->rext.log2_sao_offset_scale_chroma;
+   }
 
    context->desc.h265.IDRPicFlag = hevc->slice_parsing_fields.bits.IdrPicFlag;
    context->desc.h265.RAPPicFlag = hevc->slice_parsing_fields.bits.RapPicFlag;
@@ -212,6 +253,9 @@ void vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context,
    vlVaSortRefPicSet(context, context->desc.h265.RefPicSetStCurrBefore, context->desc.h265.NumPocStCurrBefore, false);
    vlVaSortRefPicSet(context, context->desc.h265.RefPicSetStCurrAfter, context->desc.h265.NumPocStCurrAfter, true);
    context->desc.h265.LtCurrDone = context->desc.h265.NumPocLtCurr < 2;
+   /* Filled by vlVaDecoderHEVCBitstreamHeader for slices that select an SPS
+    * short-term reference picture set. */
+   context->desc.h265.CurrRpsIdx = 0xff;
 
    context->desc.h265.NumShortTermPictureSliceHeaderBits = hevc->st_rps_bits;
 
@@ -316,10 +360,6 @@ void vlVaDecoderHEVCBitstreamHeader(vlVaContext *context, vlVaBuffer *buf)
    struct pipe_h265_pps *pps = pic->pps;
    struct pipe_h265_sps *sps = pic->pps->sps;
 
-   /* Only need to parse slice header if the LtCurr order is unknown */
-   if (pic->LtCurrDone)
-      return;
-
    struct vl_vlc vlc;
    vl_vlc_init(&vlc, 1, (const void * const*)&buf->data, &buf->size);
    vl_vlc_eatbits(&vlc, 1);
@@ -372,11 +412,18 @@ void vlVaDecoderHEVCBitstreamHeader(vlVaContext *context, vlVaBuffer *buf)
    if (nal_unit_type != PIPE_H265_NAL_IDR_W_RADL && nal_unit_type != PIPE_H265_NAL_IDR_N_LP) {
       vl_rbsp_u(&rbsp, sps->log2_max_pic_order_cnt_lsb_minus4 + 4); /* slice_pic_order_cnt_lsb */
       if (!vl_rbsp_u(&rbsp, 1)) { /* short_term_ref_pic_set_sps_flag */
+         pic->CurrRpsIdx = 0xff;
          for (unsigned i = 0; i < pic->NumShortTermPictureSliceHeaderBits; i++)
             vl_rbsp_u(&rbsp, 1);
-      } else if (sps->num_short_term_ref_pic_sets > 1) {
-          vl_rbsp_u(&rbsp, util_logbase2_ceil(sps->num_short_term_ref_pic_sets)); /* short_term_ref_pic_set_idx */
+      } else {
+         pic->CurrRpsIdx = 0;
+         if (sps->num_short_term_ref_pic_sets > 1)
+            pic->CurrRpsIdx = vl_rbsp_u(&rbsp, util_logbase2_ceil(sps->num_short_term_ref_pic_sets)); /* short_term_ref_pic_set_idx */
       }
+      /* The short-term RPS index is useful even when no long-term references
+       * need the remainder of this parser. */
+      if (pic->LtCurrDone)
+         return;
       if (sps->long_term_ref_pics_present_flag) {
          if (sps->num_long_term_ref_pics_sps > 0)
             num_long_term_sps = vl_rbsp_ue(&rbsp);
@@ -405,10 +452,13 @@ void vlVaDecoderHEVCBitstreamHeader(vlVaContext *context, vlVaBuffer *buf)
                ltr_tmp[ltr_idx++].msb = delta_poc_msb_present_flag;
             }
          }
-         if (sps->sps_temporal_mvp_enabled_flag)
-            vl_rbsp_u(&rbsp, 1); /* temporal_mvp_enable */
       }
+      if (sps->sps_temporal_mvp_enabled_flag)
+         vl_rbsp_u(&rbsp, 1); /* slice_temporal_mvp_enabled_flag */
    }
+
+   if (pic->LtCurrDone)
+      return;
 
    /* We don't know how many SPS LTRs are used, but we do know how many LTRs
     * from slice header are used, so derive the SPS LTRs this way. */

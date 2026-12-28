@@ -10,8 +10,8 @@
 //! this terminology.
 //! https://en.wikipedia.org/wiki/Data-flow_analysis#Basic_principles
 
-use crate::bitset::BitSet;
 use crate::cfg::CFG;
+use mesa_util::bitset::BitSet;
 use std::collections::VecDeque;
 
 /// A FIFO where each item is unique
@@ -187,8 +187,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitset::BitSet;
     use crate::cfg::CFGBuilder;
+    use mesa_util::bitset::BitSet;
     use std::hash::RandomState;
 
     fn check_graph_reachability(
@@ -202,7 +202,7 @@ mod tests {
         for &(a, b) in edges {
             builder.add_edge(a, b);
         }
-        let cfg = builder.as_cfg();
+        let cfg = builder.as_cfg(true);
 
         let mut reachable_in: Vec<BitSet> =
             (0..cfg.len()).map(|_| Default::default()).collect();
@@ -265,7 +265,7 @@ mod tests {
         for &(a, b) in edges {
             builder.add_edge(a, b);
         }
-        let cfg = builder.as_cfg();
+        let cfg = builder.as_cfg(true);
 
         let mut reachable_in: Vec<BitSet> =
             (0..cfg.len()).map(|_| Default::default()).collect();
@@ -328,7 +328,7 @@ mod tests {
         for &(a, b) in edges {
             builder.add_edge(a, b);
         }
-        let cfg = builder.as_cfg();
+        let cfg = builder.as_cfg(true);
 
         let mut iter_in: Vec<u32> = vec![0; cfg.len()];
         let mut iter_out: Vec<u32> = vec![0; cfg.len()];

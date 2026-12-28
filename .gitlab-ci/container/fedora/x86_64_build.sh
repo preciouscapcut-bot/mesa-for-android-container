@@ -68,7 +68,6 @@ DEPS=(
     "pkgconfig(xfixes)"
     "pkgconfig(xrandr)"
     "pkgconfig(xshmfence)"
-    "pkgconfig(xtensor)"
     "pkgconfig(xxf86vm)"
     "pkgconfig(zlib)"
     procps-ng
@@ -79,6 +78,7 @@ DEPS=(
     python3-ply
     python3-pycparser
     python3-yaml
+    SDL3-devel
     spirv-tools-devel
     spirv-llvm-translator-devel
     vulkan-headers
@@ -105,6 +105,8 @@ rm -rf $XORGMACROS_VERSION
 . .gitlab-ci/container/install-meson.sh
 
 . .gitlab-ci/container/build-rust.sh build
+
+. .gitlab-ci/container/build-sccache.sh
 
 . .gitlab-ci/container/build-bindgen.sh
 

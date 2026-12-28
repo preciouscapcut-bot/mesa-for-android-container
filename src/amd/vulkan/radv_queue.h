@@ -91,6 +91,8 @@ struct radv_queue {
 
    uint64_t last_shader_upload_seq;
    bool sqtt_present;
+
+   VkCommandPool utrace_command_pool;
 };
 
 VK_DEFINE_HANDLE_CASTS(radv_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
@@ -100,6 +102,11 @@ radv_queue_device(const struct radv_queue *queue)
 {
    return (struct radv_device *)queue->vk.base.device;
 }
+
+#define radv_queue_set_lost(queue, ...)                                                                                \
+   (radv_queue_handle_fault_state((queue)), vk_queue_set_lost(&(queue)->vk, __VA_ARGS__))
+
+void radv_queue_handle_fault_state(struct radv_queue *queue);
 
 int radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
                     const VkDeviceQueueCreateInfo *create_info,

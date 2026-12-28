@@ -6,6 +6,8 @@
  *    Rob Clark <robclark@freedesktop.org>
  */
 
+#include "compiler/glsl_types.h"
+
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -25,6 +27,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "drm-uapi/drm_fourcc.h"
 
 #include "freedreno_fence.h"
@@ -91,6 +94,34 @@ DEBUG_GET_ONCE_FLAGS_OPTION(fd_mesa_debug, "FD_MESA_DEBUG", fd_debug_options, 0)
 int fd_mesa_debug = 0;
 bool fd_binning_enabled = true;
 
+static bool
+fd_kgsl_dmabuf_enabled(void)
+{
+   /* The PRoot/container path has no DRM render node, so applications select
+    * the KGSL backend explicitly through TERMUX_VA_GPU_BACKEND.  Honor that
+    * selection before the screen is created; enabling it from the VA bridge
+    * would be too late for ANGLE's GBM allocations. */
+   const char *backend = getenv("TERMUX_VA_GPU_BACKEND");
+   return debug_get_bool_option("FD_KGSL_ENABLE_DMABUF", false) ||
+          debug_get_bool_option("XWAYLAND_FORCE_KGSL_SURFACELESS", false) ||
+          (backend && strcmp(backend, "kgsl") == 0);
+}
+
+static bool
+fd_termux_va_bridge_active(void)
+{
+   const char *force = os_get_option("TERMUX_VA_BRIDGE");
+   if (force && *force)
+      return strcmp(force, "0") != 0 && strcmp(force, "false") != 0 &&
+             strcmp(force, "off") != 0;
+
+   /* The daemon socket can remain present for the whole desktop session.
+    * Use the VA driver's process-level selection to distinguish a VA client
+    * from an unrelated OpenGL application in the same session. */
+   const char *driver = os_get_option("LIBVA_DRIVER_NAME");
+   return driver && strcmp(driver, "termuxva") == 0;
+}
+
 static const char *
 fd_screen_get_name(struct pipe_screen *pscreen)
 {
@@ -125,7 +156,7 @@ fd_screen_get_timestamp(struct pipe_screen *pscreen)
    if (screen->has_timestamp) {
       uint64_t n;
       fd_pipe_get_param(screen->pipe, FD_TIMESTAMP, &n);
-      return ticks_to_ns(n);
+      return fd_ticks_to_ns(n);
    } else {
       int64_t cpu_time = os_time_get_nano();
       return cpu_time + screen->cpu_gpu_time_delta;
@@ -135,7 +166,7 @@ fd_screen_get_timestamp(struct pipe_screen *pscreen)
 static uint64_t
 fd_screen_convert_timestamp(struct pipe_screen *pscreen, uint64_t raw_timestamp)
 {
-   return ticks_to_ns(raw_timestamp);
+   return fd_ticks_to_ns(raw_timestamp);
 }
 
 static void
@@ -180,6 +211,8 @@ fd_screen_destroy(struct pipe_screen *pscreen)
 
    if (screen->compiler)
       ir3_screen_fini(pscreen);
+
+   glsl_type_singleton_decref();
 
    free(screen->perfcntr_queries);
    free(screen);
@@ -298,12 +331,18 @@ fd_init_shader_caps(struct fd_screen *screen)
          caps->max_shader_buffers = IR3_BINDLESS_SSBO_COUNT;
          caps->max_shader_images = IR3_BINDLESS_IMAGE_COUNT;
       } else if (is_a4xx(screen) || is_a5xx(screen)) {
-         /* a5xx (and a4xx for that matter) has one state-block
-          * for compute-shader SSBO's and another that is shared
-          * by VS/HS/DS/GS/FS..  so to simplify things for now
-          * just advertise SSBOs for FS and CS.  We could possibly
-          * do what blob does, and partition the space for
-          * VS/HS/DS/GS/FS.  The blob advertises:
+         /* a5xx (and a4xx for that matter) has one state-block for
+          * compute-shader SSBO's and another that is shared by VS/HS/DS/GS/FS.
+          *
+          * The SB4_CS_SSBO/ST4_UBO (base addresses) and
+          * SB4_CS_SSBO/ST4_CONSTANTS (dimensions for robustness and resinfo)
+          * are both 64 long and wrap past that, and those are shared between
+          * storage buffers and images.
+          *
+          * SB4_CS_SSBO/ST4_SHADER (constants loaded at c448) can also only fit
+          * 64 due to constant file addressing.
+          *
+          * The blob advertises:
           *
           *   GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS: 4
           *   GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS: 4
@@ -313,16 +352,37 @@ fd_init_shader_caps(struct fd_screen *screen)
           *   GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS: 24
           *   GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS: 24
           *
-          * I think that way we could avoid having to patch shaders
-          * for actual SSBO indexes by using a static partitioning.
+          * a530 VK v415:
           *
-          * Note same state block is used for images and buffers,
-          * but images also need texture state for read access
-          * (isam/isam.3d)
+          * maxPerStageDescriptorSamplers                   = 16
+          * maxPerStageDescriptorUniformBuffers             = 14
+          * maxPerStageDescriptorStorageBuffers             = 24
+          * maxPerStageDescriptorSampledImages              = 128
+          * maxPerStageDescriptorStorageImages              = 4
+          * maxPerStageDescriptorInputAttachments           = 8
+          * maxPerStageResources                            = 158
+          * maxDescriptorSetSamplers                        = 96
+          * maxDescriptorSetUniformBuffers                  = 84
+          * maxDescriptorSetUniformBuffersDynamic           = 8
+          * maxDescriptorSetStorageBuffers                  = 24
+          * maxDescriptorSetStorageBuffersDynamic           = 4
+          * maxDescriptorSetSampledImages                   = 768
+          * maxDescriptorSetStorageImages                   = 24
+          * maxDescriptorSetInputAttachments                = 8
+          *
+          * For now we just support the same 24 images and 24 ssbos in the FS
+          * and CS as the blob does, and don't support them for the VS.  To add
+          * VS, we'd have to statically allocate the 64 descriptor slots between
+          * the two.
+          *
+          * However, readonly images also need texture state for read access
+          * (isam/isam.3d) so we have to limit to at most the number of textures
+          * supported (though we'll have trouble if you have texturing plus max
+          * images).
           */
          if (i == MESA_SHADER_FRAGMENT || i == MESA_SHADER_COMPUTE) {
-            caps->max_shader_buffers =
-            caps->max_shader_images = 24;
+            caps->max_shader_images = MIN2(24, caps->max_sampler_views);
+            caps->max_shader_buffers = 24;
          }
       }
    }
@@ -351,11 +411,11 @@ fd_init_compute_caps(struct fd_screen *screen)
    caps->max_grid_size[1] = options->max_workgroup_count[1];
    caps->max_grid_size[2] = options->max_workgroup_count[2];
 
-   caps->max_block_size[0] = 1024;
-   caps->max_block_size[1] = 1024;
-   caps->max_block_size[2] = 64;
-
    caps->max_threads_per_block = options->max_workgroup_invocations;
+
+   caps->max_block_size[0] =
+   caps->max_block_size[1] =
+   caps->max_block_size[2] = MIN2(1024, caps->max_threads_per_block);
 
    caps->max_global_size = os_get_gpu_heap_size(1.0f, NULL);
 
@@ -383,14 +443,25 @@ fd_init_screen_caps(struct fd_screen *screen)
 
    u_init_pipe_screen_caps(&screen->base, 1);
 
-   /* On the kgsl stack the screen's control fd is the sde-kms display node
-    * (renderD128); drmGetCap(DRM_CAP_PRIME) there does not report the GPU's
-    * real PRIME import/export support, so u_init_pipe_screen_caps() leaves
-    * caps.dmabuf unset and EGL never advertises EGL_EXT_image_dma_buf_import
-    * (which kwin/GL compositors need to import client buffers).  The kgsl
-    * backend does support dmabuf import/export (FD_FEATURE_IMPORT_DMABUF), so
-    * force the cap on. */
-   caps->dmabuf = 0x1 /*DRM_PRIME_CAP_IMPORT*/ | 0x2 /*DRM_PRIME_CAP_EXPORT*/;
+   /* KGSL mappings are not CPU/GPU coherent on the Android kernels used by
+    * the termux-va bridge.  Do not let upload managers keep persistent maps
+    * while the bridge is active: they otherwise never call buffer_unmap after
+    * writing vertex and constant data, leaving no point at which the cache
+    * can be cleaned.  Ordinary KGSL OpenGL clients retain persistent maps so
+    * that ARB_buffer_storage and the corresponding GL 4.4+ capabilities stay
+    * available. */
+   if (screen->is_kgsl && fd_termux_va_bridge_active())
+      caps->buffer_map_persistent_coherent = false;
+
+   /* On the kgsl stack the screen's control fd may be a display/controller fd
+    * rather than the kgsl GPU fd, so drmGetCap(DRM_CAP_PRIME) cannot describe
+    * the backend's real import/export support.  The kgsl backend allocates
+    * shared buffers from dma-heap/ION and imports them into KGSL, so advertise
+    * dmabuf support only for that path. */
+   if (screen->kgsl_dmabuf) {
+      caps->dmabuf =
+         0x1 /*DRM_PRIME_CAP_IMPORT*/ | 0x2 /*DRM_PRIME_CAP_EXPORT*/;
+   }
 
    /* this is probably not totally correct.. but it's a start: */
 
@@ -418,10 +489,12 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->texture_mirror_clamp_to_edge = true;
    caps->gl_spirv = true;
    caps->cl_gl_sharing = true;
-   caps->fbfetch_coherent = true;
+   caps->fbfetch_coherent = is_a5xx(screen) || is_a6xx(screen);
    caps->has_const_bw = true;
 
    caps->copy_between_compressed_and_plain_formats =
+      is_a5xx(screen) || is_a6xx(screen);
+
    caps->multi_draw_indirect =
    caps->draw_parameters =
    caps->multi_draw_indirect_params =
@@ -466,6 +539,9 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->clip_halfz =
       is_a3xx(screen) || is_a4xx(screen) || is_a5xx(screen) || is_a6xx(screen);
 
+   /* a2xx has no depth export from the pixel shader */
+   caps->fragment_shader_depth = !is_a2xx(screen);
+
    caps->texture_multisample =
    caps->image_store_formatted =
    caps->image_load_formatted = is_a5xx(screen) || is_a6xx(screen);
@@ -474,11 +550,11 @@ fd_init_screen_caps(struct fd_screen *screen)
 
    caps->surface_sample_count = is_a6xx(screen);
 
-   caps->depth_clip_disable = is_a3xx(screen) || is_a4xx(screen) || is_a6xx(screen);
+   caps->depth_clip_disable = !is_a2xx(screen);
 
    caps->post_depth_coverage =
-   caps->depth_clip_disable_separate =
-   caps->demote_to_helper_invocation = is_a6xx(screen);
+   caps->depth_clip_disable_separate = is_a6xx(screen);
+   caps->demote_to_helper_invocation = is_a5xx(screen) || is_a6xx(screen);
 
    caps->sampler_reduction_minmax =
    caps->sampler_reduction_minmax_arb =
@@ -547,6 +623,13 @@ fd_init_screen_caps(struct fd_screen *screen)
 
    caps->glsl_feature_level_compatibility = caps->glsl_feature_level;
 
+   /* a702 could report this too, but exposing the OES sample extensions on
+    * it is left for a follow-up.
+    */
+   caps->fs_sample_variables =
+      is_a4xx(screen) || is_a5xx(screen) ||
+      (is_a6xx(screen) && !screen->info->props.is_a702);
+
    caps->shader_buffer_offset_alignment =
       is_a6xx(screen) ? 64 : (is_a5xx(screen) || is_a4xx(screen) ? 4 : 0);
 
@@ -563,9 +646,10 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->force_persample_interp = false;
 
    caps->fbfetch =
-      fd_device_version(screen->dev) >= FD_VERSION_GMEM_BASE && is_a6xx(screen) ?
-      screen->max_rts : 0;
-   caps->sample_shading = is_a6xx(screen);
+      fd_device_version(screen->dev) >= FD_VERSION_GMEM_BASE &&
+            (is_a5xx(screen) || is_a6xx(screen)) ?
+         screen->max_rts : 0;
+   caps->sample_shading = is_a5xx(screen) || is_a6xx(screen);
 
    caps->context_priority_mask = screen->priority_mask;
 
@@ -606,6 +690,8 @@ fd_init_screen_caps(struct fd_screen *screen)
     */
    caps->gl_clamp = is_a2xx(screen);
 
+   caps->needs_split_planar_samplers = true;
+
    caps->clip_planes =
       /* Gens that support GS, have GS lowered into a quasi-VS which confuses
        * the frontend clip-plane lowering.  So we handle this in the backend
@@ -631,9 +717,7 @@ fd_init_screen_caps(struct fd_screen *screen)
       (is_a5xx(screen) ? 0 : 1);
 
    /* Stream output. */
-   caps->max_vertex_streams =
-      (is_a6xx(screen) && !screen->info->props.is_a702) ?  /* has SO + GS */
-         PIPE_MAX_SO_BUFFERS : 0;
+   caps->max_vertex_streams = screen->info->props.num_xfb_streams;
    caps->max_stream_output_buffers = is_ir3(screen) ? PIPE_MAX_SO_BUFFERS : 0;
    caps->stream_output_pause_resume =
    caps->stream_output_interleave_buffers =
@@ -656,14 +740,16 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->max_texture_cube_levels =
       is_a6xx(screen) || is_a5xx(screen) || is_a4xx(screen) ? 15 : 14;
 
-   caps->max_texture_3d_levels = is_a3xx(screen) ? 11 : 12;
+   caps->max_texture_3d_levels =
+      is_a2xx(screen) || is_a3xx(screen) ? 11 : 12;
 
    caps->max_texture_array_layers = is_a6xx(screen) ? 2048 :
       (is_a3xx(screen) || is_a4xx(screen) || is_a5xx(screen) ? 256 : 0);
 
    /* Render targets. */
    caps->max_render_targets = screen->max_rts;
-   caps->max_dual_source_render_targets = (is_a3xx(screen) || is_a6xx(screen)) ? 1 : 0;
+   caps->max_dual_source_render_targets =
+      (is_a3xx(screen) || is_a5xx(screen) || is_a6xx(screen)) ? 1 : 0;
 
    /* Queries. */
    caps->occlusion_query =
@@ -672,11 +758,12 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->query_time_elapsed =
       /* only a4xx, requires new enough kernel so we know max_freq: */
       (is_a4xx(screen) || is_a5xx(screen) || is_a6xx(screen));
-   caps->timer_resolution = ticks_to_ns(1);
+   caps->timer_resolution = fd_ticks_to_ns(1);
    caps->query_buffer_object =
    caps->query_so_overflow =
    caps->query_pipeline_statistics_single = is_a6xx(screen);
 
+   caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
    caps->vendor_id = 0x5143;
    caps->device_id = 0xFFFFFFFF;
 
@@ -733,9 +820,28 @@ fd_init_screen_caps(struct fd_screen *screen)
             BITFIELD_MASK(MESA_SHADER_STAGES);
          caps->shader_subgroup_supported_features |=
             PIPE_SHADER_SUBGROUP_FEATURE_QUAD;
+         caps->shader_subgroup_quad_all_stages = true;
       }
 
       caps->shader_ballot = caps->shader_subgroup_size <= 64;
+
+      /* Up to 16 bytes are accelerated */
+      caps->hw_clear_buffer_sizes = 1 | 2 | 4 | 8 | 16;
+   }
+
+   /* All of the varying outputs go into the VPC, which counts towards our
+    * max_outputs cap.  We do skip this on 5xx, where the HW actually supports
+    * 128 (https://vulkan.gpuinfo.org/displayreport.php?id=2037#properties) but
+    * we only claim 64.
+    *
+    * MESA_SHADER_TESS_CTRL is left as default, because that mask is the
+    * per-patch built-ins rather than fixed-function outputs.
+    */
+   if (!is_a5xx(screen)) {
+      caps->ignored_output_varyings[MESA_SHADER_VERTEX] =
+         caps->ignored_output_varyings[MESA_SHADER_TESS_EVAL] =
+            caps->ignored_output_varyings[MESA_SHADER_GEOMETRY] =
+               caps->ignored_output_varyings[MESA_SHADER_MESH] = 0;
    }
 }
 
@@ -772,6 +878,7 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
    struct fd_screen *screen = fd_screen(pscreen);
 
    whandle->stride = stride;
+   whandle->size = fd_bo_size(bo);
 
    if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
       return fd_bo_get_name(bo, &whandle->handle) == 0;
@@ -819,6 +926,23 @@ fd_screen_query_dmabuf_modifiers(struct pipe_screen *pscreen,
                                  uint64_t *modifiers,
                                  unsigned int *external_only, int *count)
 {
+   struct fd_screen *screen = fd_screen(pscreen);
+
+   if (screen->kgsl_dmabuf) {
+      *count = is_format_supported(pscreen, format,
+                                   DRM_FORMAT_MOD_LINEAR) ? 1 : 0;
+
+      if (*count && max > 0) {
+         if (modifiers)
+            modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+
+         if (external_only)
+            external_only[0] = !is_rendering_supported(pscreen, format);
+      }
+
+      return;
+   }
+
    const uint64_t all_modifiers[] = {
       DRM_FORMAT_MOD_LINEAR,
       DRM_FORMAT_MOD_QCOM_COMPRESSED,
@@ -851,6 +975,13 @@ fd_screen_is_dmabuf_modifier_supported(struct pipe_screen *pscreen,
                                        enum pipe_format format,
                                        bool *external_only)
 {
+   struct fd_screen *screen = fd_screen(pscreen);
+
+   if (screen->kgsl_dmabuf &&
+       modifier != DRM_FORMAT_MOD_LINEAR &&
+       modifier != DRM_FORMAT_MOD_INVALID)
+      return false;
+
    return is_format_supported(pscreen, format, modifier);
 }
 
@@ -933,14 +1064,19 @@ fd_screen_create(int fd,
    if (!dev)
       return NULL;
 
+   glsl_type_singleton_init_or_ref();
+
    struct fd_screen *screen = CALLOC_STRUCT(fd_screen);
    struct pipe_screen *pscreen;
    uint64_t val;
 
    fd_screen_debug_init();
 
-   if (!screen)
+   if (!screen) {
+      glsl_type_singleton_decref();
+      fd_device_del(dev);
       return NULL;
+   }
 
 #ifdef HAVE_PERFETTO
    fd_perfetto_init();
@@ -951,6 +1087,8 @@ fd_screen_create(int fd,
    pscreen = &screen->base;
 
    screen->dev = dev;
+   screen->is_kgsl = fd_get_features(dev) & FD_FEATURE_KGSL;
+   screen->kgsl_dmabuf = screen->is_kgsl && fd_kgsl_dmabuf_enabled();
    screen->ro = ro;
 
    // maybe this should be in context?
@@ -964,6 +1102,7 @@ fd_screen_create(int fd,
       DBG("could not get GMEM size");
       goto fail;
    }
+   uint32_t kernel_gmem_size = val;
    screen->gmemsize_bytes = debug_get_num_option("FD_MESA_GMEM", val);
 
    if (fd_device_version(dev) >= FD_VERSION_GMEM_BASE) {
@@ -984,6 +1123,7 @@ fd_screen_create(int fd,
       screen->has_timestamp = true;
 
    screen->dev_id = fd_pipe_dev_id(screen->pipe);
+   fd_dev_check_gmem_size(screen->dev_id, kernel_gmem_size);
 
    if (fd_pipe_get_param(screen->pipe, FD_GPU_ID, &val)) {
       DBG("could not get gpu-id");
@@ -1070,6 +1210,10 @@ fd_screen_create(int fd,
    screen->dev_info = info;
    screen->info = &screen->dev_info;
 
+   if (fd_pipe_get_param(screen->pipe, FD_HIGHEST_BANK_BIT, &val) || !val)
+      val = screen->info->highest_bank_bit;
+   screen->highest_bank_bit = val;
+
    switch (screen->gen) {
    case 2:
       fd2_screen_init(pscreen);
@@ -1143,7 +1287,7 @@ fd_screen_create(int fd,
 
    pscreen->get_timestamp = fd_screen_get_timestamp;
 
-   if (is_a6xx(screen))
+   if (is_a5xx(screen) || is_a6xx(screen))
       pscreen->convert_timestamp = fd_screen_convert_timestamp;
 
    pscreen->fence_reference = _fd_fence_ref;

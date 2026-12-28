@@ -20,7 +20,7 @@ anv_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'anv',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
     '--device-prefix', 'gfx9',
     '--device-prefix', 'gfx11',
     '--device-prefix', 'gfx12',
@@ -95,7 +95,7 @@ endif
 
 libanv_drirc_files = custom_target(
   'libanv_drirc',
-  input : ['anv_drirc_gen.py', drirc_gen, join_paths(dir_source_root, 'src/util/00-anv-defaults.conf')],
+  input : ['anv_drirc_gen.py', drirc_gen, '00-anv-defaults.conf'],
   output : ['anv_drirc.c', 'anv_drirc.h'],
   command : [prog_python, '@INPUT0@',
              '-p', join_paths(dir_source_root, 'src/util/'),
@@ -129,12 +129,12 @@ anv_per_hw_ver_files = files(
   'genX_cmd_draw.c',
   'genX_cmd_draw_generated_flush.h',
   'genX_cmd_draw_generated_indirect.h',
+  'genX_huc.h',
   'genX_cmd_video.c',
   'genX_cmd_video_enc.c',
   'genX_gfx_state.c',
   'genX_gpu_memcpy.c',
   'genX_init_state.c',
-  'genX_internal_kernels.c',
   'genX_query.c',
   'genX_simple_shader.c',
   'genX_shader.c',
@@ -227,6 +227,7 @@ libanv_files = files(
   'anv_nir_push_constants_analysis.c',
   'anv_nir_push_descriptor_analysis.c',
   'anv_nir_realign_cbv.c',
+  'anv_nir_xe2_r11g11b10_atomic_wa.c',
   'anv_perf.c',
   'anv_physical_device.c',
   'anv_pipeline_cache.c',
@@ -245,13 +246,14 @@ libanv_files = files(
   'anv_utrace.c',
   'anv_va.c',
   'anv_video.c',
+  'anv_video_brc_tables.c',
   'anv_wsi.c',
-  'bvh/anv_bvh.h',
-  'bvh/anv_build_interface.h',
+  'bvh/anv_bvh_defines.h',
 )
 
 anv_deps = [
   dep_libdrm,
+  dep_regex,
   dep_valgrind,
   idep_genxml,
   idep_mesautil,
@@ -263,6 +265,7 @@ anv_deps = [
   idep_intel_blorp,
   idep_mda,
   idep_anv_drirc,
+  idep_metrics_library_intel,
 ]
 
 if with_platform_x11

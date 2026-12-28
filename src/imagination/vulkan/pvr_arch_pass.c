@@ -34,7 +34,6 @@
 #include "pvr_formats.h"
 #include "pvr_hw_pass.h"
 #include "pvr_macros.h"
-#include "pvr_pds.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "pvr_types.h"
@@ -69,8 +68,11 @@ static bool pvr_is_subpass_initops_flush_needed(
    uint32_t color_attachment_mask;
 
    for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
-      if (hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+      VkAttachmentLoadOp op = hw_render->color_init[i].op;
+      if (op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+          op != VK_ATTACHMENT_LOAD_OP_NONE) {
          render_loadop_mask |= (1 << hw_render->color_init[i].index);
+      }
    }
 
    /* If there are no load ops then there's nothing to flush. */
@@ -846,7 +848,6 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
       attachment->vk_format = desc->format;
       attachment->sample_count = desc->samples;
-      attachment->initial_layout = desc->initialLayout;
       attachment->index = i;
 
       /* On cores without gs_rta_support, PBE resolves might depend on writes

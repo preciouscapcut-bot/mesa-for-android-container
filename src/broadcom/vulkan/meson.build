@@ -3,7 +3,7 @@
 
 v3dv_drirc = custom_target(
   'v3dv_drirc',
-  input  : [files('v3dv_drirc_gen.py'), drirc_gen, join_paths(dir_source_root, 'src/util/00-v3dv-defaults.conf')],
+  input  : [files('v3dv_drirc_gen.py'), drirc_gen, '00-v3dv-defaults.conf'],
   output : ['v3dv_drirc.c', 'v3dv_drirc.h'],
   command : [
     prog_python, '@INPUT0@',
@@ -21,7 +21,7 @@ v3dv_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'v3dv',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
     '--device-prefix', 'ver42',
     '--device-prefix', 'ver71',
   ],
@@ -43,6 +43,7 @@ libv3dv_files = files(
   'v3dv_event.c',
   'v3dv_format_table.h',
   'v3dv_formats.c',
+  'v3dv_host_copy.c',
   'v3dv_image.c',
   'v3dv_image.h',
   'v3dv_limits.h',
@@ -72,7 +73,6 @@ files_per_version = files(
   'v3dvx_meta_common.c',
   'v3dvx_pipeline.c',
   'v3dvx_private.h',
-  'v3dvx_queue.c',
 )
 
 v3d_versions = ['42', '71']

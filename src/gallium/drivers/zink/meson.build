@@ -10,6 +10,7 @@ files_libzink = files(
   'zink_compiler.c',
   'zink_context.c',
   'zink_kopper.c',
+  'zink_list_restart.c',
   'zink_descriptors.c',
   'zink_draw.cpp',
   'zink_fence.c',
@@ -23,6 +24,7 @@ files_libzink = files(
   'zink_state.c',
   'zink_surface.c',
   'zink_synchronization.cpp',
+  'zink_video.c',
 )
 
 zink_device_info = custom_target(
@@ -56,6 +58,7 @@ zink_nir_algebraic_c = custom_target(
 
 zink_c_args = []
 inc_zink_vk = []
+zink_link_args = []
 
 if host_machine.system() == 'darwin'
 
@@ -75,12 +78,19 @@ if host_machine.system() == 'darwin'
       endif
     endif
     inc_zink_vk += include_directories(moltenvk_includes)
-  else
-    error('moltenvk-dir is required but not set.')
+    zink_c_args += '-DHAVE_MOLTENVK'
   endif
 
   zink_c_args += ['-x','objective-c'] # Put compiler into objective-C mode to allow for MacOS types, like IOSurface and CAMetalLayer
   zink_c_args += ['-iframework' , 'Foundation']
+
+  # zink dlopen()s the Vulkan loader (libvulkan.1.dylib) via a bare
+  # "@rpath/..." path at runtime (see VK_LIBNAME in zink_screen.c).  This linker
+  # argument ensures the mach-o of the libvulkan.1.dylib client dyld contains
+  # the proper load commands to locate libvulkan.1.dylib at runtime.
+  if with_vulkan_loader_rpath != ''
+    zink_link_args += ['-Wl,-rpath,' + with_vulkan_loader_rpath]
+  endif
 
 endif
 
@@ -93,7 +103,7 @@ libzink = static_library(
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_vulkan_util, inc_zink_vk],
   link_args : [ld_args_build_id],
   dependencies: [
-    idep_nir_headers, idep_mesautil, idep_vulkan_util_headers,
+    idep_nir_headers, idep_mesautil, idep_vulkan_util_headers, idep_vtn,
     idep_vulkan_wsi_defines, idep_vulkan_util, dep_libdrm, vulkan_wsi_deps, idep_ntv,
   ],
   c_args: zink_c_args,
@@ -107,6 +117,7 @@ endif
 driver_zink = declare_dependency(
   compile_args : '-DGALLIUM_ZINK',
   link_with : zink_deps,
+  link_args : zink_link_args,
 )
 
 if with_tests

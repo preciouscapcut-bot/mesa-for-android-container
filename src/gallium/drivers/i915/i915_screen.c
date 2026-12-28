@@ -27,7 +27,6 @@
 
 #include "compiler/nir/nir.h"
 #include "draw/draw_context.h"
-#include "nir/nir_to_tgsi.h"
 #include "util/format/u_format.h"
 #include "util/format/u_format_s3tc.h"
 #include "util/os_misc.h"
@@ -127,7 +126,6 @@ static const nir_shader_compiler_options i915_compiler_options = {
 };
 
 static const struct nir_shader_compiler_options gallivm_nir_options = {
-   .fdot_replicates = true,
    .lower_bitops = true, /* required for !CAP_INTEGERS nir_to_tgsi */
    .lower_scmp = true,
    .lower_flrp32 = true,
@@ -154,8 +152,6 @@ static const struct nir_shader_compiler_options gallivm_nir_options = {
    .lower_unpack_half_2x16 = true,
    .lower_extract_byte = true,
    .lower_extract_word = true,
-   .lower_uadd_carry = true,
-   .lower_usub_borrow = true,
    .lower_mul_2x32_64 = true,
    .lower_ifind_msb = true,
    .max_unroll_iterations = 32,
@@ -166,6 +162,7 @@ static const struct nir_shader_compiler_options gallivm_nir_options = {
    .support_indirect_inputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
    .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
    .no_integers = true,
+   .has_fused_comp_and_csel = true,
 };
 
 static void
@@ -206,6 +203,7 @@ i915_optimize_nir(struct nir_shader *s)
       NIR_PASS(progress, s, nir_opt_loop);
       NIR_PASS(progress, s, nir_opt_undef);
       NIR_PASS(progress, s, nir_opt_loop_unroll);
+      NIR_PASS(progress, s, nir_opt_licm, NULL);
 
    } while (progress);
 
@@ -313,6 +311,7 @@ i915_init_screen_caps(struct i915_screen *is)
    caps->user_vertex_buffers = true;
    caps->mixed_color_depth_bits = true;
    caps->tgsi_texcoord = true;
+   caps->polygon_stipple = true;
 
    caps->texture_transfer_modes =
    caps->pci_group =
@@ -353,7 +352,7 @@ i915_init_screen_caps(struct i915_screen *is)
    /* Fragment coordinate conventions. */
    caps->fs_coord_origin_upper_left =
    caps->fs_coord_pixel_center_half_integer = true;
-   caps->endianness = PIPE_ENDIAN_LITTLE;
+   caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
    caps->max_varyings = 10;
 
    caps->nir_images_as_deref = false;

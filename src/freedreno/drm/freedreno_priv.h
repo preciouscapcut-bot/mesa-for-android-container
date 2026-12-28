@@ -424,6 +424,7 @@ struct fd_bo_funcs {
    uint64_t (*iova)(struct fd_bo *bo);
    void (*set_name)(struct fd_bo *bo, const char *fmt, va_list ap);
    int (*dmabuf)(struct fd_bo *bo);
+   int (*sync_to_gpu)(struct fd_bo *bo);
 
    /**
     * Optional hook that is called before ->destroy().  In the case of
@@ -453,6 +454,15 @@ struct fd_bo_funcs {
    void (*set_metadata)(struct fd_bo *bo, void *metadata, uint32_t metadata_size);
    int (*get_metadata)(struct fd_bo *bo, void *metadata, uint32_t metadata_size);
 };
+
+static inline bool
+fd_bo_may_be_shared(const struct fd_bo *bo)
+{
+   /* KGSL also allocates scanout-only BOs through dma-buf. */
+   return (bo->alloc_flags & FD_BO_SHARED) ||
+          ((bo->alloc_flags & FD_BO_SCANOUT) &&
+           (bo->dev->features & FD_FEATURE_KGSL));
+}
 
 void fd_bo_add_fence(struct fd_bo *bo, struct fd_fence *fence);
 void *fd_bo_map_os_mmap(struct fd_bo *bo);

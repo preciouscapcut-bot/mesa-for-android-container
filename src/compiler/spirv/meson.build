@@ -36,6 +36,7 @@ files_libvtn = files(
   'vtn_amd.c',
   'vtn_cfg.c',
   'vtn_cmat.c',
+  'vtn_constants.c',
   'vtn_debug.c',
   'vtn_glsl450.c',
   'vtn_opencl.c',
@@ -94,7 +95,7 @@ if get_option('mesa-clc') != 'system' and (with_driver_using_cl or \
    )
 endif
 
-if with_tests
+if with_tests and not with_nir_headers_only
   test(
     'spirv_tests',
     executable(

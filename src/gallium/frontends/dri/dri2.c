@@ -59,18 +59,6 @@
 
 #include "drm-uapi/drm_fourcc.h"
 
-struct dri2_buffer
-{
-   __DRIbuffer base;
-   struct pipe_resource *resource;
-};
-
-static inline struct dri2_buffer *
-dri2_buffer(__DRIbuffer * driBufferPriv)
-{
-   return (struct dri2_buffer *) driBufferPriv;
-}
-
 /**
  * Invalidate the drawable.
  *
@@ -102,11 +90,6 @@ dri_invalidate_drawable(struct dri_drawable *drawable)
    p_atomic_inc(&drawable->base.stamp);
 }
 
-bool
-dri_image_drawable_get_buffers(struct dri_drawable *drawable,
-                               struct __DRIimageList *images,
-                               const enum st_attachment_type *statts,
-                               unsigned statts_count);
 bool
 dri_image_drawable_get_buffers(struct dri_drawable *drawable,
                                struct __DRIimageList *images,
@@ -154,21 +137,12 @@ dri_image_drawable_get_buffers(struct dri_drawable *drawable,
     *    st_api_make_current
     *    st_manager_validate_framebuffers (part of st_validate_state)
     */
-   return drawable->screen->image.loader->getBuffers(
+   return drawable->screen->loader.image->getBuffers(
                                           drawable,
                                           color_format,
                                           (uint32_t *)&drawable->base.stamp,
                                           drawable->loaderPrivate, buffer_mask,
                                           images);
-}
-
-static void
-dri2_release_buffer(__DRIbuffer *bPriv)
-{
-   struct dri2_buffer *buffer = dri2_buffer(bPriv);
-
-   pipe_resource_reference(&buffer->resource, NULL);
-   FREE(buffer);
 }
 
 void
@@ -183,7 +157,7 @@ dri2_set_in_fence_fd(struct dri_image *img, int fd)
  * Backend functions for pipe_frontend_drawable.
  */
 
-static void
+void
 dri2_allocate_textures(struct dri_context *ctx,
                        struct dri_drawable *drawable,
                        const enum st_attachment_type *statts,
@@ -193,7 +167,7 @@ dri2_allocate_textures(struct dri_context *ctx,
    struct pipe_resource templ;
    bool alloc_depthstencil = false;
    unsigned i, j;
-   const __DRIimageLoaderExtension *image = screen->image.loader;
+   const __DRIimageLoaderExtension *image = screen->loader.image;
    /* Image specific variables */
    struct __DRIimageList images;
 
@@ -227,13 +201,16 @@ dri2_allocate_textures(struct dri_context *ctx,
       /* Flush the texture before unreferencing, so that other clients can
        * see what the driver has rendered.
        */
-      if (i != ST_ATTACHMENT_DEPTH_STENCIL && drawable->textures[i]) {
+      if (i != ST_ATTACHMENT_DEPTH_STENCIL && drawable->textures[i] &&
+          !(i == ST_ATTACHMENT_BACK_LEFT && drawable->back_buffer_fenced)) {
          struct pipe_context *pipe = ctx->st->pipe;
          pipe->flush_resource(pipe, drawable->textures[i]);
       }
 
       pipe_resource_reference(&drawable->textures[i], NULL);
    }
+
+   drawable->back_buffer_fenced = false;
 
    if (drawable->stvis.samples > 1) {
       for (i = 0; i < ST_ATTACHMENT_COUNT; i++) {
@@ -262,45 +239,7 @@ dri2_allocate_textures(struct dri_context *ctx,
    templ.depth0 = 1;
    templ.array_size = 1;
 
-   if (images.image_mask & __DRI_IMAGE_BUFFER_FRONT) {
-      struct pipe_resource **buf =
-         &drawable->textures[ST_ATTACHMENT_FRONT_LEFT];
-      struct pipe_resource *texture = images.front->texture;
-
-      drawable->w = texture->width0;
-      drawable->h = texture->height0;
-
-      pipe_resource_reference(buf, texture);
-      dri_image_fence_sync(ctx, images.front);
-   }
-
-   if (images.image_mask & __DRI_IMAGE_BUFFER_BACK) {
-      struct pipe_resource **buf =
-         &drawable->textures[ST_ATTACHMENT_BACK_LEFT];
-      struct pipe_resource *texture = images.back->texture;
-
-      drawable->w = texture->width0;
-      drawable->h = texture->height0;
-
-      pipe_resource_reference(buf, texture);
-      dri_image_fence_sync(ctx, images.back);
-   }
-
-   if (images.image_mask & __DRI_IMAGE_BUFFER_SHARED) {
-      struct pipe_resource **buf =
-         &drawable->textures[ST_ATTACHMENT_BACK_LEFT];
-      struct pipe_resource *texture = images.back->texture;
-
-      drawable->w = texture->width0;
-      drawable->h = texture->height0;
-
-      pipe_resource_reference(buf, texture);
-      dri_image_fence_sync(ctx, images.back);
-
-      ctx->is_shared_buffer_bound = true;
-   } else {
-      ctx->is_shared_buffer_bound = false;
-   }
+   ctx->is_shared_buffer_bound = dri_drawable_bind_images(ctx, drawable, &images);
 
    /* Note: if there is both a back and a front buffer,
     * then they have the same size.
@@ -308,56 +247,8 @@ dri2_allocate_textures(struct dri_context *ctx,
    templ.width0 = drawable->w;
    templ.height0 = drawable->h;
 
-   /* Allocate private MSAA colorbuffers. */
-   if (drawable->stvis.samples > 1) {
-      for (i = 0; i < statts_count; i++) {
-         enum st_attachment_type statt = statts[i];
-
-         if (statt == ST_ATTACHMENT_DEPTH_STENCIL)
-            continue;
-
-         if (drawable->textures[statt]) {
-            templ.format = drawable->textures[statt]->format;
-            templ.bind = drawable->textures[statt]->bind &
-                         (PIPE_BIND_RENDER_TARGET | PIPE_BIND_BLENDABLE |
-                          PIPE_BIND_SAMPLER_VIEW);
-            templ.nr_samples = drawable->stvis.samples;
-            templ.nr_storage_samples = drawable->stvis.samples;
-
-            /* Try to reuse the resource.
-             * (the other resource parameters should be constant)
-             */
-            if (!drawable->msaa_textures[statt] ||
-                drawable->msaa_textures[statt]->width0 != templ.width0 ||
-                drawable->msaa_textures[statt]->height0 != templ.height0) {
-               /* Allocate a new one. */
-               pipe_resource_reference(&drawable->msaa_textures[statt], NULL);
-
-               drawable->msaa_textures[statt] =
-                  screen->base.screen->resource_create(screen->base.screen,
-                                                       &templ);
-               assert(drawable->msaa_textures[statt]);
-
-               /* If there are any MSAA resources, we should initialize them
-                * such that they contain the same data as the single-sample
-                * resources we just got from the X server.
-                *
-                * The reason for this is that the gallium frontend (and
-                * therefore the app) can access the MSAA resources only.
-                * The single-sample resources are not exposed
-                * to the gallium frontend.
-                *
-                */
-               dri_pipe_blit(ctx->st->pipe,
-                             drawable->msaa_textures[statt],
-                             drawable->textures[statt]);
-            }
-         }
-         else {
-            pipe_resource_reference(&drawable->msaa_textures[statt], NULL);
-         }
-      }
-   }
+   dri_drawable_allocate_msaa_textures(ctx, drawable, statts, statts_count,
+                                       &templ);
 
    /* Allocate a private depth-stencil buffer. */
    if (alloc_depthstencil) {
@@ -403,14 +294,14 @@ dri2_allocate_textures(struct dri_context *ctx,
    }
 }
 
-static bool
+bool
 dri2_flush_frontbuffer(struct dri_context *ctx,
                        struct dri_drawable *drawable,
                        enum st_attachment_type statt)
 {
-   const __DRIimageLoaderExtension *image = drawable->screen->image.loader;
+   const __DRIimageLoaderExtension *image = drawable->screen->loader.image;
    const __DRImutableRenderBufferLoaderExtension *shared_buffer_loader =
-      drawable->screen->mutableRenderBuffer.loader;
+      drawable->screen->loader.mutable_render_buffer;
    struct pipe_context *pipe = ctx->st->pipe;
    struct pipe_fence_handle *fence = NULL;
    int fence_fd = -1;
@@ -465,23 +356,15 @@ dri2_flush_frontbuffer(struct dri_context *ctx,
 /**
  * The struct dri_drawable flush_swapbuffers callback
  */
-static void
+void
 dri2_flush_swapbuffers(struct dri_context *ctx,
                        struct dri_drawable *drawable)
 {
-   const __DRIimageLoaderExtension *image = drawable->screen->image.loader;
+   const __DRIimageLoaderExtension *image = drawable->screen->loader.image;
 
    if (image && image->flushSwapBuffers) {
       image->flushSwapBuffers(drawable, drawable->loaderPrivate);
    }
-}
-
-static void
-dri2_update_tex_buffer(struct dri_drawable *drawable,
-                       struct dri_context *ctx,
-                       struct pipe_resource *res)
-{
-   /* no-op */
 }
 
 static const struct dri2_format_mapping r8_b8_g8_mapping = {
@@ -687,6 +570,7 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                               int width, int height, const struct dri2_format_mapping *map,
                               int num_handles, struct winsys_handle *whandle,
                               unsigned bind,
+                              unsigned *error,
                               void *loaderPrivate)
 {
    struct pipe_screen *pscreen = screen->base.screen;
@@ -697,6 +581,11 @@ dri_create_image_from_winsys(struct dri_screen *screen,
    bool use_lowered = false;
    const unsigned format_planes = util_format_get_num_planes(map->pipe_format);
    uint64_t modifier = whandle[0].modifier;
+
+   if (getenv("DMD_VA_LOG"))
+      fprintf(stderr, "tva-dri import begin fourcc=%#x map=%s %ux%u handles=%d modifier=%#" PRIx64 "\n",
+              map->dri_fourcc, util_format_short_name(map->pipe_format),
+              width, height, num_handles, modifier);
 
    if (format_and_modifier_supported(pscreen, map->pipe_format, screen->target, 0, 0,
                                      PIPE_BIND_RENDER_TARGET, modifier))
@@ -713,6 +602,17 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r8_g8b8_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      /* On the KGSL/ANGLE path, importing the high-level
+       * R8_G8B8_420 resource can produce stale or incorrectly sampled
+       * frames even though the underlying dma-buf planes are valid.  Use the
+       * native R8/GR88 plane resources for that Android backend. */
+      const char *backend = getenv("TERMUX_VA_GPU_BACKEND");
+      if (backend && (!strcmp(backend, "kgsl") ||
+                      !strcmp(backend, "KGSL")))
+         use_lowered = true;
+      if (getenv("DMD_VA_LOG"))
+         fprintf(stderr, "tva-dri import fallback NV12 -> %s\n",
+                 util_format_short_name(map->pipe_format));
    }
 
    /* For NV21, see if we have support for sampling r8_b8g8 */
@@ -830,12 +730,21 @@ dri_create_image_from_winsys(struct dri_screen *screen,
          tex_usage |= PIPE_BIND_SAMPLER_VIEW;
    }
 
-   if (!tex_usage)
+   if (!tex_usage) {
+      *error = __DRI_IMAGE_ERROR_BAD_MATCH;
       return NULL;
+   }
+
+   if (getenv("DMD_VA_LOG"))
+      fprintf(stderr, "tva-dri import selected map=%s usage=%#x lowered=%d planes=%u\n",
+              util_format_short_name(map->pipe_format), tex_usage,
+              use_lowered, format_planes);
 
    img = CALLOC_STRUCT(dri_image);
-   if (!img)
+   if (!img) {
+      *error = __DRI_IMAGE_ERROR_BAD_ALLOC;
       return NULL;
+   }
 
    unsigned handle_usage = 0;
 
@@ -858,20 +767,29 @@ dri_create_image_from_winsys(struct dri_screen *screen,
 
       tex = pscreen->resource_from_handle(pscreen, &templ, &whandle[i], handle_usage);
       if (!tex) {
+         if (getenv("DMD_VA_LOG"))
+            fprintf(stderr, "tva-dri import resource failed extra plane=%d fmt=%s %ux%u stride=%u offset=%u\n",
+                    i, util_format_short_name(templ.format), templ.width0,
+                    templ.height0, whandle[i].stride, whandle[i].offset);
          pipe_resource_reference(&img->texture, NULL);
          FREE(img);
+         *error = __DRI_IMAGE_ERROR_BAD_ALLOC;
          return NULL;
       }
 
       img->texture = tex;
+      if (getenv("DMD_VA_LOG"))
+         fprintf(stderr, "tva-dri import resource extra plane=%d fmt=%s %ux%u stride=%u offset=%u ok\n",
+                 i, util_format_short_name(templ.format), templ.width0,
+                 templ.height0, whandle[i].stride, whandle[i].offset);
    }
 
    for (i = (use_lowered ? map->nplanes : format_planes) - 1; i >= 0; i--) {
       struct pipe_resource *tex;
 
       templ.next = img->texture;
-      templ.width0 = width >> map->planes[i].width_shift;
-      templ.height0 = height >> map->planes[i].height_shift;
+      templ.width0 = DIV_ROUND_UP(width, 1 << map->planes[i].width_shift);
+      templ.height0 = DIV_ROUND_UP(height, 1 << map->planes[i].height_shift);
       if (use_lowered)
          templ.format = map->planes[i].dri_format;
       else
@@ -882,8 +800,14 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                &templ, &whandle[use_lowered ? map->planes[i].buffer_index : i],
                handle_usage);
       if (!tex) {
+         if (getenv("DMD_VA_LOG"))
+            fprintf(stderr, "tva-dri import resource failed plane=%d fmt=%s %ux%u stride=%u offset=%u\n",
+                    i, util_format_short_name(templ.format), templ.width0,
+                    templ.height0, whandle[use_lowered ? map->planes[i].buffer_index : i].stride,
+                    whandle[use_lowered ? map->planes[i].buffer_index : i].offset);
          pipe_resource_reference(&img->texture, NULL);
          FREE(img);
+         *error = __DRI_IMAGE_ERROR_BAD_ALLOC;
          return NULL;
       }
 
@@ -896,10 +820,16 @@ dri_create_image_from_winsys(struct dri_screen *screen,
          pipe_resource_reference(&img->texture, NULL);
          pipe_resource_reference(&tex, NULL);
          FREE(img);
+         *error = __DRI_IMAGE_ERROR_BAD_ACCESS;
          return NULL;
       }
 
       img->texture = tex;
+      if (getenv("DMD_VA_LOG"))
+         fprintf(stderr, "tva-dri import resource plane=%d fmt=%s %ux%u stride=%u offset=%u ok\n",
+                 i, util_format_short_name(templ.format), templ.width0,
+                 templ.height0, whandle[use_lowered ? map->planes[i].buffer_index : i].stride,
+                 whandle[use_lowered ? map->planes[i].buffer_index : i].offset);
    }
 
    img->level = 0;
@@ -956,11 +886,46 @@ dri_create_image(struct dri_screen *screen,
    struct pipe_screen *pscreen = screen->base.screen;
    struct dri_image *img;
    struct pipe_resource templ;
+   enum pipe_format pipe_format;
    unsigned tex_usage = 0;
    unsigned count = _count;
+   int image_format = format;
 
-   if (!map)
+   /* Planar GBM formats use their Gallium alias as the create-image input,
+    * while the DRI mapping table only carries the DRM FourCC. */
+   if (!map && format == PIPE_FORMAT_R8_G8B8_420_UNORM) {
+      map = &r8_g8b8_mapping;
+      image_format = PIPE_FORMAT_NV12;
+   }
+
+   if (getenv("DMD_VA_LOG") && format == PIPE_FORMAT_R8_G8B8_420_UNORM)
+      fprintf(stderr, "tva-dri create image format=%d map=%p size=%dx%d\n", format,
+              (void *) map, width, height);
+
+   if (!map) {
+      if (getenv("DMD_VA_LOG"))
+         fprintf(stderr, "tva-dri create image has no format mapping\\n");
       return NULL;
+   }
+
+   if (modifiers && count > 0) {
+      bool has_valid_modifier = false;
+
+      /* It's acceptable to create an image with INVALID modifier in the list,
+       * but it cannot be on the only modifier (since it will certainly fail
+       * later). While we could easily catch this after modifier creation, doing
+       * the check here is a convenient debug check likely pointing at whatever
+       * interface the client is using to build its modifier list.
+       */
+      for (unsigned i = 0; i < count; i++) {
+         if (modifiers[i] != DRM_FORMAT_MOD_INVALID) {
+            has_valid_modifier = true;
+            break;
+         }
+      }
+      if (!has_valid_modifier)
+         return NULL;
+   }
 
    if (!pscreen->resource_create_with_modifiers && count > 0)
       return NULL;
@@ -969,17 +934,14 @@ dri_create_image(struct dri_screen *screen,
        height > pscreen->caps.max_texture_2d_size)
       return NULL;
 
-   if (pscreen->is_format_supported(pscreen, map->pipe_format, screen->target,
-                                    0, 0, PIPE_BIND_RENDER_TARGET))
-      tex_usage |= PIPE_BIND_RENDER_TARGET;
-   if (pscreen->is_format_supported(pscreen, map->pipe_format, screen->target, 0, 0,
-                                    PIPE_BIND_SAMPLER_VIEW) ||
-       pscreen->is_format_supported(pscreen, map->pipe_format, screen->target, 0, 0,
-                                    PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SAMPLER_VIEW_SUBOPTIMAL))
-      tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+   pipe_format = dri2_get_create_format(screen, map->pipe_format, &tex_usage);
 
-   if (!tex_usage)
+   if (!tex_usage) {
+      if (getenv("DMD_VA_LOG") && format == PIPE_FORMAT_R8_G8B8_420_UNORM)
+         fprintf(stderr, "tva-dri create image format unsupported pipe=%u\n",
+                 map->pipe_format);
       return NULL;
+   }
 
    if (use & __DRI_IMAGE_USE_SCANOUT)
       tex_usage |= PIPE_BIND_SCANOUT;
@@ -1003,7 +965,7 @@ dri_create_image(struct dri_screen *screen,
 
    memset(&templ, 0, sizeof(templ));
    templ.bind = tex_usage;
-   templ.format = map->pipe_format;
+   templ.format = pipe_format;
    templ.target = PIPE_TEXTURE_2D;
    templ.last_level = 0;
    templ.width0 = width;
@@ -1011,25 +973,79 @@ dri_create_image(struct dri_screen *screen,
    templ.depth0 = 1;
    templ.array_size = 1;
 
-   if (modifiers)
+   if (map->nplanes > 1) {
+      struct pipe_resource *next = NULL;
+      unsigned plane_width = width;
+      const char *backend = getenv("TERMUX_VA_GPU_BACKEND");
+
+      /* KGSL aligns the R8 and RG8 planes to 64 texels, giving chroma a
+       * 128-byte pitch alignment. Pad both allocations to that byte width
+       * so Chromium's NV12 layout validation never sees UV stride > Y
+       * stride. The DRI image keeps the application's visible dimensions. */
+      if (map->dri_fourcc == DRM_FORMAT_NV12 && backend &&
+          (!strcmp(backend, "kgsl") || !strcmp(backend, "KGSL")))
+         plane_width = align(width, 128);
+
+      /* Planar GBM allocations are represented by one resource per plane.
+       * The resources may use separate dma-bufs; GBM exposes them through
+       * the per-plane handle accessors. */
+      for (int plane = map->nplanes - 1; plane >= 0; plane--) {
+         struct pipe_resource plane_templ = templ;
+
+         if (map->planes[plane].dri_format == __DRI_IMAGE_FORMAT_NONE) {
+            pipe_resource_reference(&next, NULL);
+            FREE(img);
+            return NULL;
+         }
+
+         plane_templ.format = map->planes[plane].dri_format;
+         plane_templ.width0 = DIV_ROUND_UP(plane_width,
+                                         1u << map->planes[plane].width_shift);
+         plane_templ.height0 = DIV_ROUND_UP(height,
+                                          1u << map->planes[plane].height_shift);
+         plane_templ.next = next;
+
+         struct pipe_resource *resource;
+         if (modifiers)
+            resource = pscreen->resource_create_with_modifiers(pscreen,
+                                                               &plane_templ,
+                                                               modifiers,
+                                                               count);
+         else
+            resource = pscreen->resource_create(pscreen, &plane_templ);
+
+         if (!resource) {
+            pipe_resource_reference(&next, NULL);
+            FREE(img);
+            return NULL;
+         }
+
+         next = resource;
+      }
+      img->texture = next;
+   } else if (modifiers) {
       img->texture =
          screen->base.screen
             ->resource_create_with_modifiers(screen->base.screen,
                                              &templ,
                                              modifiers,
                                              count);
-   else
+   } else {
       img->texture =
          screen->base.screen->resource_create(screen->base.screen, &templ);
+   }
    if (!img->texture) {
+      if (getenv("DMD_VA_LOG") && format == PIPE_FORMAT_R8_G8B8_420_UNORM)
+         fprintf(stderr, "tva-dri create image resource allocation failed pipe=%u\n",
+                 map->pipe_format);
       FREE(img);
       return NULL;
    }
 
    img->level = 0;
    img->layer = 0;
-   img->dri_format = format;
-   img->dri_fourcc = map->dri_fourcc;
+   img->dri_format = image_format;
+   img->dri_fourcc = dri2_get_image_fourcc(screen, map, pipe_format);
    img->use = use;
    img->in_fence_fd = -1;
 
@@ -1058,7 +1074,8 @@ dri2_query_image_common(struct dri_image *image, int attrib, int *value)
          if (!map)
             return false;
 
-         *value = map->dri_fourcc;
+         *value = dri2_get_image_fourcc(image->screen, map,
+                                        image->texture->format);
       }
       return true;
    case __DRI_IMAGE_ATTRIB_COMPRESSION_RATE:
@@ -1417,7 +1434,14 @@ dri2_from_dma_bufs(struct dri_screen *screen,
                     void *loaderPrivate)
 {
    struct dri_image *img;
-   const struct dri2_format_mapping *map = dri2_get_mapping_by_fourcc(fourcc);
+   struct dri2_format_mapping import_map;
+   const struct dri2_format_mapping *map =
+      dri2_get_import_mapping(screen, fourcc, &import_map);
+
+   if (getenv("DMD_VA_LOG"))
+      fprintf(stderr, "tva-dri from_dma_bufs fourcc=%#x %ux%u modifier=%#" PRIx64 " fds=%d map=%s\n",
+              fourcc, width, height, modifier, num_fds,
+              map ? util_format_short_name(map->pipe_format) : "none");
 
    if (!screen->dmabuf_import) {
       if (error)
@@ -1437,13 +1461,20 @@ dri2_from_dma_bufs(struct dri_screen *screen,
    if (dri_flags & __DRI_IMAGE_PRIME_LINEAR_BUFFER)
       flags |= PIPE_BIND_PRIME_BLIT_DST;
 
-   const int expected_num_fds = dri2_get_modifier_num_planes(screen, modifier, fourcc);
-   if (!map || expected_num_fds == 0) {
+   const int expected_num_fds =
+      map ? dri2_get_modifier_num_planes(screen, modifier, map->dri_fourcc) : 0;
+   if (expected_num_fds == 0) {
+      if (getenv("DMD_VA_LOG"))
+         fprintf(stderr, "tva-dri from_dma_bufs reject map=%p expected_fds=%d\n",
+                 (void *)map, expected_num_fds);
       err = __DRI_IMAGE_ERROR_BAD_MATCH;
       goto exit;
    }
 
    if (num_fds != expected_num_fds) {
+      if (getenv("DMD_VA_LOG"))
+         fprintf(stderr, "tva-dri from_dma_bufs reject fd count=%d expected=%d\n",
+                 num_fds, expected_num_fds);
       err = __DRI_IMAGE_ERROR_BAD_MATCH;
       goto exit;
    }
@@ -1468,11 +1499,10 @@ dri2_from_dma_bufs(struct dri_screen *screen,
 
    img = dri_create_image_from_winsys(screen, width, height, map,
                                        num_fds, whandles, flags,
+                                       &err,
                                        loaderPrivate);
-   if (img == NULL) {
-      err = __DRI_IMAGE_ERROR_BAD_ALLOC;
+   if (img == NULL)
       goto exit;
-   }
 
    img->dri_fourcc = fourcc;
    img->dri_format = map->dri_format;
@@ -1730,19 +1760,6 @@ dri_set_blob_cache_funcs(struct dri_screen *screen, __DRIblobCacheSet set,
       return;
 
    disk_cache_set_callbacks(cache, set, get);
-}
-
-/*
- * Backend function init_screen.
- */
-
-void
-dri2_init_drawable(struct dri_drawable *drawable, bool isPixmap, int alphaBits)
-{
-   drawable->allocate_textures = dri2_allocate_textures;
-   drawable->flush_frontbuffer = dri2_flush_frontbuffer;
-   drawable->update_tex_buffer = dri2_update_tex_buffer;
-   drawable->flush_swapbuffers = dri2_flush_swapbuffers;
 }
 
 /**

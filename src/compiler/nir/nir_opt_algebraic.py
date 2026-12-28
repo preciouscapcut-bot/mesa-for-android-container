@@ -39,16 +39,14 @@ d = 'd'
 e = 'e'
 NAN = math.nan
 
+when = nir_algebraic.TransformCondExpr
+
 has_fmulz = '(options->has_fmulz || \
               (options->has_fmulz_no_denorms && \
                !nir_is_denorm_preserve(info->float_controls_execution_mode, 32)))'
 
 has_ffmaz = '(options->has_ffmaz_no_denorms && \
               !nir_is_denorm_preserve(info->float_controls_execution_mode, 32))'
-
-denorm_ftz_16 = 'nir_is_denorm_flush_to_zero(info->float_controls_execution_mode, 16)'
-denorm_ftz_32 = 'nir_is_denorm_flush_to_zero(info->float_controls_execution_mode, 32)'
-denorm_ftz_64 = 'nir_is_denorm_flush_to_zero(info->float_controls_execution_mode, 64)'
 
 # Written in the form (<search>, <replace>) where <search> is an expression
 # and <replace> is either an expression or a value.  An expression is
@@ -99,6 +97,23 @@ denorm_ftz_64 = 'nir_is_denorm_flush_to_zero(info->float_controls_execution_mode
 # means that the replacement expression won't preserve the sign of zero of the
 # result, and so it will be skipped if the matching instruction has the
 # 'signed_zero_preserve' flag set.
+#
+# In addition to <search> and <replace>, the tuple can contain the test status
+# and transform conditions. A transform condition is a C expression using the
+# "shader" (nir_shader *), "options" (nir_shader_compiler_options *), or "info"
+# (shader_info *) variables. If the condition is wrapped in an when(), it can
+# also use variables corresponding to names in the search expression:
+# - variables with a constant ('#<name>') source have <name>_def (nir_def *) and
+#   <name> variable with a double data type if all the variable's sources in the search
+#   expression are float, or the explicit type ('#<name>(type)';
+#   bool for bool and 1-bit values, uint64_t/int64_t for uint/int and double for float).
+# - other variables have a <name> (nir_def *) variable.
+# All variables in the search expression also have <name>_var (nir_match_variable *).
+# When the search expression has constant sources, the condition is run for each
+# component.
+#
+# A tuple can have at most one string transform condition and at most one when()
+# transform condition.
 
 # based on https://web.archive.org/web/20180105155939/http://forum.devmaster.net/t/fast-and-accurate-sine-cosine/9648
 def lowered_sincos(c):
@@ -158,9 +173,7 @@ optimize_fcanonicalize = [
    # another, because we don't know if they flush the same way.
    # Constant folding would also not flush, so there is already a lot of handwaving
    # involved, and this mode is supposed to be fast, not 100% reproducible.
-   (('fcanonicalize', 'a@16'), a, '!'+denorm_ftz_16),
-   (('fcanonicalize', 'a@32'), a, '!'+denorm_ftz_32),
-   (('fcanonicalize', 'a@64'), a, '!'+denorm_ftz_64),
+   (('fcanonicalize', a), a, when('!nir_is_denorm_flush_to_zero(info->float_controls_execution_mode, a->bit_size)')),
 
    # If denormals are required to be flushed we can still
    # eliminate it if any denormals are already flushed or will be flushed.
@@ -190,8 +203,13 @@ optimizations = [
    (('imul', a, '#b(is_neg_power_of_two)'), ('ineg', ('ishl', a, ('find_lsb', ('iabs', b)))), '!options->lower_bitops'),
    (('ishl', a, '#b'), ('imul', a, ('ishl', 1, b)), 'options->lower_bitops'),
 
+   # Only do this when there is no support for imad32 and if imul_2x32_64 also
+   # gets lowered as otherwise this optimization will actually hurt. It won't
+   # be able to beat a 3 instruction sequence (or 2 with zero high/low bits in
+   # the constant).
    (('imul@64', a, '#b(is_bitcount2)'), ('iadd', ('ishl', a, ('ufind_msb', b)), ('ishl', a, ('find_lsb', b))),
-    '!options->lower_bitops && (options->lower_int64_options & (nir_lower_imul64 | nir_lower_shift64)) == nir_lower_imul64'),
+    '!options->lower_bitops && !options->has_imad32 && ' +
+    '(options->lower_int64_options & (nir_lower_imul64 | nir_lower_imul_2x32_64 | nir_lower_shift64)) == (nir_lower_imul64 | nir_lower_imul_2x32_64)'),
 
    (('unpack_64_2x32_split_x', ('imul_2x32_64(is_used_once)', a, b)), ('imul', a, b)),
    (('unpack_64_2x32_split_x', ('umul_2x32_64(is_used_once)', a, b)), ('imul', a, b)),
@@ -428,19 +446,18 @@ optimizations += [
     # Split fmad better for optimizations. It might get merged to fmad later.
     (('fmad', a, b, c), ('fadd', ('fmul', a, b), c)),
     (('fmadz', a, b, c), ('fadd', ('fmulz', a, b), c)),
+
+
+    # Bitwise operations affecting the sign may be replaced by equivalent
+    # floating point operations, except possibly for denormal
+    # behaviour hence the is_only_used_as_float.
+    (('iand(is_only_used_as_float)', a, '#b(uint)'), ('fabs', a),
+     when('a->bit_size >= 16 && b == BITFIELD64_MASK(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+    (('ixor(is_only_used_as_float)', a, '#b(uint)'), ('fneg', a),
+     when('a->bit_size >= 16 && b == BITFIELD64_BIT(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+    (('ior(is_only_used_as_float)', a, '#b(uint)'), ('fneg', ('fabs', a)),
+     when('a->bit_size >= 16 && b == BITFIELD64_BIT(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
 ]
-
-# Bitwise operations affecting the sign may be replaced by equivalent
-# floating point operations, except possibly for denormal
-# behaviour hence the is_only_used_as_float.
-for sz in (16, 32, 64):
-    sign_bit = 1 << (sz - 1)
-
-    optimizations.extend([
-        (('iand(is_only_used_as_float)', f'a@{sz}', sign_bit - 1), ('fabs', a)),
-        (('ixor(is_only_used_as_float)', f'a@{sz}', sign_bit), ('fneg', a)),
-        (('ior(is_only_used_as_float)', f'a@{sz}', sign_bit), ('fneg', ('fabs', a))),
-    ])
 
 # Shorthand for the expansion of just the dot product part of the [iu]dp4a
 # instructions.
@@ -626,22 +643,6 @@ for s in [8, 16, 32, 64]:
                  ('bcsel', in_bounds(d, e), ('ishl', c, ('iand', ('iadd', d, e), mask)), 0))),
    ])
 
-# Optimize a pattern of address calculation created by DXVK where the offset is
-# divided by 4 and then multipled by 4. This can be turned into an iand and the
-# additions before can be reassociated to CSE the iand instruction.
-
-for size, mask in ((8, 0xff), (16, 0xffff), (32, 0xffffffff), (64, 0xffffffffffffffff)):
-    a_sz = 'a@{}'.format(size)
-
-    optimizations.extend([
-       # 'a >> #b << #b' -> 'a & ~((1 << #b) - 1)'
-       (('ishl', ('ushr', a_sz, '#b'), b), ('iand', a, ('ishl', mask, b))),
-       (('ishl', ('ishr', a_sz, '#b'), b), ('iand', a, ('ishl', mask, b))),
-
-       # This does not trivially work with ishr.
-       (('ushr', ('ishl', a_sz, '#b'), b), ('iand', a, ('ushr', mask, b))),
-    ])
-
 # Collapses ubfe(ubfe(a, b, c), d, e) when b, c, d, e are constants.
 def ubfe_ubfe(a, b, c, d, e):
     inner_offset = ('iand', b, 0x1f)
@@ -685,37 +686,52 @@ optimizations.extend([
      ubfe_ubfe(a, b, c, d, 31)),
 ])
 
-for log2 in range(1, 7): # powers of two from 2 to 64
-   v = 1 << log2
-   mask = -v
-   a_is_multiple = 'a(is_unsigned_multiple_of_{})'.format(v)
-
-   optimizations.extend([
-       (('iand', a_is_multiple, mask), a),
-       # Reassociate for improved CSE
-       (('iand', ('iadd', a_is_multiple, b), mask), ('iadd', ('iand', b, mask), a)),
-   ])
-
-# To save space in the state tables, reduce to the set that is known to help.
-# Previously, this was range(1, 32).  In addition, a couple rules inside the
-# loop are commented out.  Revisit someday, probably after mesa/#2635 has some
-# resolution.
-for i in [1, 2, 16, 24]:
-    lo_mask = 0xffffffff >> i
-    hi_mask = (0xffffffff << i) & 0xffffffff
-
-    optimizations.extend([
-        # This pattern seems to only help in the soft-fp64 code.
-        (('ishl@32', ('iand', 'a@32', lo_mask), i), ('ishl', a, i)),
-#        (('ushr@32', ('iand', 'a@32', hi_mask), i), ('ushr', a, i)),
-#        (('ishr@32', ('iand', 'a@32', hi_mask), i), ('ishr', a, i)),
-
-        (('iand', ('ishl', 'a@32', i), hi_mask), ('ishl', a, i)),
-        (('iand', ('ushr', 'a@32', i), lo_mask), ('ushr', a, i)),
-#        (('iand', ('ishr', 'a@32', i), lo_mask), ('ushr', a, i)), # Yes, ushr is correct
-    ])
-
 optimizations.extend([
+   # Optimize a pattern of address calculation created by DXVK where the offset is
+   # divided by 4 and then multipled by 4. This can be turned into an iand and the
+   # additions before can be reassociated to CSE the iand instruction.
+
+   # 'a >> #b << #b' -> 'a & ~((1 << #b) - 1)'
+   (('ishl', ('ushr', a, '#b'), b), ('iand', a, ('ishl', -1, b))),
+   (('ishl', ('ishr', a, '#b'), b), ('iand', a, ('ishl', -1, b))),
+
+   # This does not trivially work with ishr.
+   (('ushr', ('ishl', a, '#b'), b), ('iand', a, ('ushr', -1, b))),
+
+   (('iand', a, '#b(uint)'), a,
+    when('''b & BITFIELD64_BIT(a->bit_size - 1) &&
+            nir_def_num_lsb_zero(state->numlsb_ht, nir_get_scalar((nir_def *)a, a_var->src.swizzle[component])) >=
+            util_last_bit64(~b & u_uintN_max(a->bit_size))''')),
+
+   # Reassociate for improved CSE
+   (('iand', ('iadd', a, b), '#c(uint)'), ('iadd', ('iand', b, c), a),
+    when('''c & BITFIELD64_BIT(a->bit_size - 1) &&
+            nir_def_num_lsb_zero(state->numlsb_ht, nir_get_scalar((nir_def *)a, a_var->src.swizzle[component])) >=
+            util_last_bit64(~c & u_uintN_max(a->bit_size))''')),
+
+   # Remove masking before/after shifts that already remove those bits
+   # This pattern seems to only help in the soft-fp64 code.
+   (('ishl', ('iand', a, '#b(uint)'), '#c(uint)'), ('ishl', a, c),
+    when('(~b & (u_uintN_max(a->bit_size) >> (c & (a->bit_size - 1)))) == 0')),
+   (('ushr', ('iand', a, '#b(uint)'), '#c(uint)'), ('ushr', a, c),
+    when('(~b & u_uintN_max(a->bit_size) & (u_uintN_max(a->bit_size) << (c & (a->bit_size - 1)))) == 0')),
+   (('ishr', ('iand', a, '#b(uint)'), '#c(uint)'), ('ishr', a, c),
+    when('(~b & u_uintN_max(a->bit_size) & (u_uintN_max(a->bit_size) << (c & (a->bit_size - 1)))) == 0')),
+
+   (('iand', ('ishl', a, '#b(uint)'), '#c(uint)'), ('ishl', a, b),
+    when('(~c & u_uintN_max(a->bit_size) & (u_uintN_max(a->bit_size) << (b & (a->bit_size - 1)))) == 0')),
+   (('iand', ('ushr', a, '#b(uint)'), '#c(uint)'), ('ushr', a, b),
+    when('(~c & (u_uintN_max(a->bit_size) >> (b & (a->bit_size - 1)))) == 0')),
+   (('iand', ('ishr', a, '#b(uint)'), '#c(uint)'), ('ushr', a, b), # Yes, ushr is correct
+    when('c == (u_uintN_max(a->bit_size) >> (b & (a->bit_size - 1)))')),
+
+   # Common, more generic version of the patterns above that can happen
+   # after lowering IO to byte addresses.
+   (('ishl', ('ushr', a, '#b(uint)'), '#c(uint)'), ('ishl', a, ('isub', c, b)),
+    when('''(b & (a->bit_size - 1)) <= (c & (a->bit_size - 1)) &&
+            nir_def_num_lsb_zero(state->numlsb_ht, nir_get_scalar((nir_def *)a, a_var->src.swizzle[component])) >=
+            (b & (a->bit_size - 1))''')),
+
    # This is common for address calculations.  Reassociating may enable the
    # 'a<<c' to be CSE'd.  It also helps architectures that have an ISHLADD
    # instruction or a constant offset field for in load / store instructions.
@@ -734,6 +750,10 @@ optimizations.extend([
    (('ishl', ('iadd(is_used_once)', ('iadd(is_used_once)', a, '#b'), c), '#d'),
     ('iadd', ('ishl', ('iadd', a, c), d), ('ishl', b, d))),
 
+   # (d - a * b) + a * c => d + a * (c - b)
+   (('iadd', ('iadd(is_used_once)', d, ('ineg(is_used_once)', ('imul(is_used_once)', a, b))), ('imul(is_used_once)', a, c)),
+    ('iadd', d, ('imul', a, ('iadd', c, ('ineg', b))))),
+
    # Comparison simplifications
    (('inot', ('flt(is_used_once)', 'a(is_a_number)', 'b(is_a_number)')), ('fge', a, b)),
    (('inot', ('fge(is_used_once)', 'a(is_a_number)', 'b(is_a_number)')), ('flt', a, b)),
@@ -751,6 +771,9 @@ optimizations.extend([
    (('iand', ('ieq', a, b), ('ine', a, b)), False),
    (('iand', ('ilt', a, b), ('ilt', b, a)), False),
    (('iand', ('ult', a, b), ('ult', b, a)), False),
+
+   (('ieq', 'a', ('inot', 'a')), False),
+   (('ine', 'a', ('inot', 'a')), True),
 
    # This helps some shaders because, after some optimizations, they end up
    # with patterns like (-a < -b) || (b < a).  In an ideal world, this sort of
@@ -1272,7 +1295,7 @@ for s in [16, 32, 64]:
        (('i2f{}'.format(s), ('f2i', ('fsign', 'a@{}'.format(s)))), ('fsign', a)),
     ])
 
-    if s < 64:
+    if s == 32:
         optimizations.extend([(('bcsel', a, ('b2f(is_used_once)', 'b@{}'.format(s)), ('b2f', 'c@{}'.format(s))), ('b2f', ('bcsel', a, b, c)))])
 
     for B in [32, 64]:
@@ -1360,8 +1383,6 @@ for op in ['iand', 'ior', 'ixor']:
 
 # Integer sizes
 for s in [8, 16, 32, 64]:
-    amount_bits = int(math.log2(s))
-
     lower_umin = 'options->lower_umin'
     lower_umax = 'options->lower_umax'
     lower_imin = 'false'
@@ -1391,13 +1412,6 @@ for s in [8, 16, 32, 64]:
        (('bcsel', ('ige', 'a@{}'.format(s), b), b, a), ('imin', a, b), '!'+lower_imin),
        (('bcsel', ('ige', 'b@{}'.format(s), a), b, a), ('imax', a, b), '!'+lower_imax),
 
-       # SM5 32-bit shifts are defined to use the 5 least significant bits (or 4 bits for 16 bits)
-       (('ishl', 'a@{}'.format(s), ('iand', s - 1, b)), ('ishl', a, b)),
-       (('ishr', 'a@{}'.format(s), ('iand', s - 1, b)), ('ishr', a, b)),
-       (('ushr', 'a@{}'.format(s), ('iand', s - 1, b)), ('ushr', a, b)),
-       (('ushr', 'a@{}'.format(s), ('ishl(is_used_once)', ('iand', b, 1), amount_bits - 1)), ('ushr', a, ('ishl', b, amount_bits - 1))),
-       (('ushr', 'a@{}'.format(s), ('ishl(is_used_once)', ('iand', b, 3), amount_bits - 2)), ('ushr', a, ('ishl', b, amount_bits - 2))),
-
        (('ior', ('ilt(is_used_once)', f'a@{s}', b), ('ilt', a, c)), ('ilt', a, ('imax', b, c)), '!'+lower_imax),
        (('ior', ('ilt(is_used_once)', f'a@{s}', c), ('ilt', b, c)), ('ilt', ('imin', a, b), c), '!'+lower_imin),
        (('ior', ('ige(is_used_once)', f'a@{s}', b), ('ige', a, c)), ('ige', a, ('imin', b, c)), '!'+lower_imin),
@@ -1417,9 +1431,23 @@ for s in [8, 16, 32, 64]:
     ])
 
     # There are no 64bit booleans in NIR
-    if s < 64:
+    if s == 32:
         # True/False are ~0 and 0 in NIR.  b2i of True is 1, and -1 is ~0 (True).
         optimizations.extend([(('ineg', ('b2i{}'.format(s), 'a@{}'.format(s))), a)])
+
+# SM5 32-bit shifts are defined to use the 5 least significant bits (or 4 bits for 16 bits)
+optimizations.extend([
+    (('ishl', a, ('iand', b, '#c(uint)')), ('ishl', a, b), when('c == (a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+    (('ishr', a, ('iand', b, '#c(uint)')), ('ishr', a, b), when('c == (a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+    (('ushr', a, ('iand', b, '#c(uint)')), ('ushr', a, b), when('c == (a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+
+    (('ushr', a, ('ishl(is_used_once)', ('iand', b, 1), '#c(uint)')),
+     ('ushr', a, ('ishl', b, c)),
+     when('c == (util_logbase2(a->bit_size) - 1)')),
+    (('ushr', a, ('ishl(is_used_once)', ('iand', b, 3), '#c(uint)')),
+     ('ushr', a, ('ishl', b, c)),
+     when('c == (util_logbase2(a->bit_size) - 2)')),
+])
 
 optimizations.extend([
    # Common pattern like 'if (i == 0 || i == 1 || ...)'
@@ -1448,6 +1476,8 @@ optimizations.extend([
               ('ushr', ('iand', a, b), ('iadd', ('ineg', ('iand', c, 31)), ('find_lsb', b)))
     )
    ),
+
+   (('bcsel', ('ine', ('iand@32', a, '#b(is_pos_power_of_two)'), 0), b, 0), ('iand', a, b)),
 
    (('b2i32', ('ine', ('iand', 'a@32', '#b(is_pos_power_of_two)'), 0)),
     ('ushr', ('iand', a, b), ('find_lsb', b)), '!options->lower_bitops'),
@@ -1726,6 +1756,11 @@ optimizations.extend([
    (('ior', ('ior', a, b), b), ('ior', a, b)),
    (('iand', ('ior', a, b), b), b),
    (('iand', ('iand', a, b), b), ('iand', a, b)),
+   (('iand', ('inot', ('iand', a, b)), ('ior', a, b)),                    ('ixor', a, b)),
+   (('ior',  ('inot', ('ior', a, b)), ('iand', a, b)),           ('inot', ('ixor', a, b))),
+   (('iand', ('ior', ('inot', a), b), ('ior', a,  ('inot', b))), ('inot', ('ixor', a, b))),
+   (('ior', ('iand', ('inot', a), b), ('iand', a, ('inot', b))),          ('ixor', a, b)),
+   (('iand', ('ior', a, '#b(uint)'), '#c(uint)'), c, when('(b & c) == c')),
 
    # It is common for sequences of (x & 1) to occur in large trees.  Replacing
    # an expression like ((a & 1) & (b & 1)) with ((a & b) & 1) allows the "&
@@ -1813,6 +1848,9 @@ optimizations.extend([
    (('bitfield_select', 0xff000000, ('ishl', 'b@32', 24), ('ushr', a, 8)), ('shfr', b, a, 8), 'options->has_shfr32'),
    (('bitfield_select', 0xffff0000, ('ishl', 'b@32', 16), ('extract_u16', a, 1)), ('shfr', b, a, 16), 'options->has_shfr32'),
    (('bitfield_select', 0xffffff00, ('ishl', 'b@32', 8), ('extract_u8', a, 3)), ('shfr', b, a, 24), 'options->has_shfr32'),
+   (('bitfield_select', 0x00ffffff, ('ushr', a, 8), ('ishl', 'b@32', 24)), ('shfr', b, a, 8), 'options->has_shfr32'),
+   (('bitfield_select', 0x0000ffff, ('extract_u16', a, 1), ('ishl', 'b@32', 16)), ('shfr', b, a, 16), 'options->has_shfr32'),
+   (('bitfield_select', 0x000000ff, ('extract_u8', a, 3), ('ishl', 'b@32', 8)), ('shfr', b, a, 24), 'options->has_shfr32'),
    (('ior', ('ishl', 'b@32', 24), ('ushr', a, 8)), ('shfr', b, a, 8), 'options->has_shfr32'),
    (('ior', ('ishl', 'b@32', 16), ('extract_u16', a, 1)), ('shfr', b, a, 16), 'options->has_shfr32'),
    (('ior', ('ishl', 'b@32', 8), ('extract_u8', a, 3)), ('shfr', b, a, 24), 'options->has_shfr32'),
@@ -2129,9 +2167,8 @@ optimizations.extend([
    (('ishr', 'a@32', 24), ('extract_i8', a, 3), '!options->lower_extract_byte'),
    (('ishr', 'a@64', 56), ('extract_i8', a, 7), '!options->lower_extract_byte'),
    (('iand', 0xff, a), ('extract_u8', a, 0), '!options->lower_extract_byte'),
-   (('ishr', ('iand', 'a@32', 0x0000ff00),  8), ('extract_u8', a, 1), '!options->lower_extract_byte'),
-   (('ishr', ('iand', 'a@64', 0x0000ff00),  8), ('extract_u8', a, 1), '!options->lower_extract_byte'),
-   (('ishr', ('iand',  a,     0x00ff0000), 16), ('extract_u8', a, 2), '!options->lower_extract_byte'),
+   (('ishr', ('iand',  a, '#b(uint)'), '#c(uint)'), ('extract_u8', a, ('ushr', c, 3)), '!options->lower_extract_byte',
+     when('c < (a->bit_size - 8) && (c % 8) == 0 && b == (0xffull << c)'), TestStatus.UNSUPPORTED),
 
    # Common pattern in many Vulkan CTS tests that read 8-bit integers from a
    # storage buffer.
@@ -2139,7 +2176,7 @@ optimizations.extend([
    (('u2u8', ('ushr', a, 8)), ('u2u8', ('extract_u8', a, 1)), '!options->lower_extract_byte'),
 
    # Common pattern after lowering 8-bit integers to 16-bit.
-   (('i2i16', ('u2u8', ('extract_u8', a, b))), ('i2i16', ('extract_i8', a, b))),
+   (('i2i16', ('u2u8', ('extract_u8', a, b))), ('u2u16', ('extract_i8', a, b))),
    (('u2u16', ('u2u8', ('extract_u8', a, b))), ('u2u16', ('extract_u8', a, b))),
 
    (('ubfe', a,  0, 8), ('extract_u8', a, 0), '!options->lower_extract_byte'),
@@ -2185,10 +2222,10 @@ optimizations.extend([
    (('iand', ('extract_u8',  a, 0), '#b'), ('iand', a, ('iand', b, 0x00ff))),
    (('iand', ('extract_u16', a, 0), '#b'), ('iand', a, ('iand', b, 0xffff))),
 
-   (('ieq', ('iand', ('extract_u8',  a, '#b'), '#c'), 0), ('ieq', ('iand', a, ('ishl', ('iand', c, 0x00ff), ('imul', ('i2i32', b),  8))), 0)),
-   (('ine', ('iand', ('extract_u8',  a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ishl', ('iand', c, 0x00ff), ('imul', ('i2i32', b),  8))), 0)),
-   (('ieq', ('iand', ('extract_u16(is_used_once)', a, '#b'), '#c'), 0), ('ieq', ('iand', a, ('ishl', ('iand', c, 0xffff), ('imul', ('i2i32', b), 16))), 0)),
-   (('ine', ('iand', ('extract_u16(is_used_once)', a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ishl', ('iand', c, 0xffff), ('imul', ('i2i32', b), 16))), 0)),
+   (('ieq', ('iand', ('extract_u8',  a, '#b'), '#c'), 0), ('ieq', ('iand', a, ('ishl', ('iand', c, 0x00ff), ('imul', b,  8))), 0)),
+   (('ine', ('iand', ('extract_u8',  a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ishl', ('iand', c, 0x00ff), ('imul', b,  8))), 0)),
+   (('ieq', ('iand', ('extract_u16(is_used_once)', a, '#b'), '#c'), 0), ('ieq', ('iand', a, ('ishl', ('iand', c, 0xffff), ('imul', b, 16))), 0)),
+   (('ine', ('iand', ('extract_u16(is_used_once)', a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ishl', ('iand', c, 0xffff), ('imul', b, 16))), 0)),
 
     # Word extraction
    (('ushr', ('ishl', 'a@32', 16), 16), ('extract_u16', a, 0), '!options->lower_extract_word'),
@@ -2209,7 +2246,14 @@ optimizations.extend([
    (('ior', ('ishl', ('u2u32', 'a@8'), 24), ('ior', ('ishl', ('u2u32', 'b@8'), 16), ('ior', ('ishl', ('u2u32', 'c@8'), 8), ('u2u32', 'd@8')))),
     ('pack_32_4x8', ('vec4', d, c, b, a)), 'options->has_pack_32_4x8'),
 
+   # Open-coded packing
    (('ior', ('ishl', a, 16), ('u2u32', 'b@16')), ('pack_32_2x16_split', b, ('u2u16', a)), '!options->lower_pack_32_2x16_split && !options->lower_pack_split'),
+   (('ior', ('ishl', a, 32), ('u2u64', 'b@32')), ('pack_64_2x32_split', b, ('u2u32', a)), '!options->lower_pack_64_2x32_split'),
+   (('ishl', ('u2u32', 'a@16'), 16), ('pack_32_2x16_split', 0, a), '!options->lower_pack_32_2x16_split && !options->lower_pack_split'),
+   (('ishl', ('u2u64', 'a@32'), 32), ('pack_64_2x32_split', 0, a), '!options->lower_pack_64_2x32_split'),
+
+   (('ior', ('pack_32_2x16_split', a, 0), ('pack_32_2x16_split', 0, b)), ('pack_32_2x16_split', a, b)),
+   (('ior', ('pack_64_2x32_split', a, 0), ('pack_64_2x32_split', 0, b)), ('pack_64_2x32_split', a, b)),
 
    # Mixed 16-bit/8-bit loads vectorized to 8-bit vector load and then lowered to 32-bit
    (('ior', ('u2u16', ('unpack_32_4x8', a)), ('ishl', ('u2u16', ('unpack_32_4x8.y', a)), 8)),
@@ -2226,12 +2270,8 @@ optimizations.extend([
 
    # Downcast followed by upcast
    (('u2u32', ('u2u8', 'a@32')), ('extract_u8', a, 0), '!options->lower_extract_byte'),
-   (('u2u32', ('i2i8', 'a@32')), ('extract_u8', a, 0), '!options->lower_extract_byte'),
-   (('i2i32', ('i2i8', 'a@32')), ('extract_i8', a, 0), '!options->lower_extract_byte'),
    (('i2i32', ('u2u8', 'a@32')), ('extract_i8', a, 0), '!options->lower_extract_byte'),
    (('u2u32', ('u2u16', 'a@32')), ('extract_u16', a, 0), '!options->lower_extract_word'),
-   (('u2u32', ('i2i16', 'a@32')), ('extract_u16', a, 0), '!options->lower_extract_word'),
-   (('i2i32', ('i2i16', 'a@32')), ('extract_i16', a, 0), '!options->lower_extract_word'),
    (('i2i32', ('u2u16', 'a@32')), ('extract_i16', a, 0), '!options->lower_extract_word'),
 
    # The extract_X16(a & 0xff) patterns aren't included because the iand will
@@ -2282,6 +2322,8 @@ optimizations.extend([
 
    (('iadd', ('pack_half_2x16_rtz_split', a, 0), ('pack_half_2x16_rtz_split', 0, b)), ('pack_half_2x16_rtz_split', a, b)),
    (('ior',  ('pack_half_2x16_rtz_split', a, 0), ('pack_half_2x16_rtz_split', 0, b)), ('pack_half_2x16_rtz_split', a, b)),
+   (('ior', ('pack_32_2x16_split', a, 0), ('pack_half_2x16_rtz_split', 0, b)), ('pack_32_2x16_split', a, ('f2f16_rtz', b))),
+   (('ior',  ('pack_half_2x16_rtz_split', a, 0), ('pack_32_2x16_split', 0, b)), ('pack_32_2x16_split', ('f2f16_rtz', a), b)),
 
    (('pack_uint_2x16', ('vec2', ('pack_half_2x16_rtz_split', a, 0), ('pack_half_2x16_rtz_split', b, 0))), ('pack_half_2x16_rtz_split', a, b)),
 
@@ -2340,20 +2382,16 @@ optimizations.extend([
    (('u2u16', ('ushr', ('ior', ('ishl', a, 16), ('u2u32', 'b@16')), 16)), ('u2u16', a)),
 ])
 
-# After the ('extract_u8', a, 0) pattern, above, triggers, there will be
-# patterns like those below.
-for extract_op in ('extract_u8', 'extract_i8'):
-   for op in ('ushr', 'ishr'):
-      optimizations.extend([((extract_op, (op, a, 8), i), (extract_op, a, i + 1)) for i in range (0, 3)])
-      optimizations.extend([((extract_op, (op, 'a@32',  8 * i), 0), (extract_op, a, i)) for i in range(2, 4)])
-      optimizations.extend([((extract_op, (op, 'a@64',  8 * i), 0), (extract_op, a, i)) for i in range(2, 8)])
-
-# After the ('extract_[iu]8', a, 3) patterns, above, trigger, there will be
-# patterns like those below.
-for op in ('extract_u8', 'extract_i8'):
-   optimizations.extend([((op, ('ishl', 'a@16',      8),     1), (op, a, 0))])
-   optimizations.extend([((op, ('ishl', 'a@32', 24 - 8 * i), 3), (op, a, i)) for i in range(2, -1, -1)])
-   optimizations.extend([((op, ('ishl', 'a@64', 56 - 8 * i), 7), (op, a, i)) for i in range(6, -1, -1)])
+# After the extract patterns above trigger, there will be patterns like those below.
+for extract_op, bit_size in (('extract_u8', 8), ('extract_i8', 8), ('extract_u16', 16), ('extract_i16', 16)):
+   optimizations.extend([
+      ((extract_op, ('ushr', a, '#b(uint)'), '#c(uint)'), (extract_op, a, ('iadd', c, ('udiv', b, bit_size))),
+       when(f'b % {bit_size} == 0 && c * {bit_size} + b < a->bit_size')),
+      ((extract_op, ('ishr', a, '#b(uint)'), '#c(uint)'), (extract_op, a, ('iadd', c, ('udiv', b, bit_size))),
+       when(f'b % {bit_size} == 0 && c * {bit_size} + b < a->bit_size')),
+      ((extract_op, ('ishl', a, '#b(uint)'), '#c(uint)'), (extract_op, a, ('isub', c, ('udiv', b, bit_size))),
+       when(f'b % {bit_size} == 0 && (int64_t)(c * {bit_size} - b) >= 0')),
+   ])
 
 for op, repl in [('ieq', 'ieq'), ('ine', 'ine'),
                  ('ult', 'ult'), ('ilt', 'ult'),
@@ -2396,6 +2434,10 @@ optimizations.extend([
    (('~fadd', ('fadd(is_used_once)', 'a(is_not_const)', 'b(is_fmul)'), '#c'), ('fadd', ('fadd', a, c), b)),
    (('~fadd', ('fadd(is_used_once)', 'a(is_not_const)', 'b(is_not_const)'), '#c'), ('fadd', ('fadd', a, c), b)),
    (('iadd', ('iadd(is_used_once)', 'a(is_not_const)', 'b(is_not_const)'), '#c'), ('iadd', ('iadd', a, c), b)),
+
+   # Previous rules can strand a constant fadd between two fmuls, blocking the folding chain
+   (('~fadd', ('fadd(is_used_once)', ('fmul', a, '#b'), '#c'), ('fmul', a, '#d')), ('fadd', ('fmul', a, ('fadd', b, d)), c)),
+   (('~fadd', ('fadd(is_used_once)', ('fmulz', a, '#b'), '#c'), ('fmulz', a, '#d')), ('fadd', ('fmulz', a, ('fadd', b, d)), c)),
 
    # Reassociate constants in add/mul chains so they can be folded together.
    # For now, we mostly only handle cases where the constants are separated by
@@ -2488,8 +2530,10 @@ optimizations.extend([
    # Misc. lowering
    (('fmod', a, b), ('fsub', a, ('fmul', b, ('ffloor', ('fdiv', a, b)))), 'options->lower_fmod'),
    (('frem', a, b), ('fsub', a, ('fmul', b, ('ftrunc', ('fdiv', a, b)))), 'options->lower_fmod'),
-   (('uadd_carry', a, b), ('b2i', ('ult', ('iadd', a, b), a)), 'options->lower_uadd_carry'),
-   (('usub_borrow', a, b), ('b2i', ('ult', a, b)), 'options->lower_usub_borrow'),
+
+   # hand-rolled iadd64
+   (('vec2', ('iadd@32', a, c), ('iadd', ('iadd', b, d), ('b2i', ('ult', ('iadd', a, c), a)))),
+     ('unpack_64_2x32', ('iadd', ('pack_64_2x32_split', a, b), ('pack_64_2x32_split', c, d))), '!(options->lower_int64_options & nir_lower_iadd64)'),
 
    (('ihadd', a, b), ('iadd', ('iand', a, b), ('ishr', ('ixor', a, b), 1)), 'options->lower_hadd'),
    (('uhadd', a, b), ('iadd', ('iand', a, b), ('ushr', ('ixor', a, b), 1)), 'options->lower_hadd'),
@@ -2593,7 +2637,6 @@ optimizations.extend([
    (('bitfield_select', 0, a, b), b),
    (('bitfield_select', a, b, -1), ('ior', ('inot', a), b)),
    (('bitfield_select', a, -1, b), ('ior', a, b)),
-   (('bitfield_select', -1, a, b), a),
    (('bitfield_select', a, b, b), b),
    (('bitfield_select', a, ('inot', b), b), ('ixor', a, b)),
    (('bitfield_select', a, b, ('inot', b)), ('inot', ('ixor', a, b))),
@@ -2602,13 +2645,15 @@ optimizations.extend([
    (('bitfield_select', ('inot', a), b, c), ('bitfield_select', a, c, b)),
    (('bitfield_select', ('ineg', ('b2i', 'a@1')), b, c), ('bcsel', a, b, c)),
 
-   (('ior', ('iand', a, b), ('iand', ('inot', a), c)), ('bitfield_select', a, b, c), 'options->has_bitfield_select'),
-   (('iadd', ('iand', a, b), ('iand', ('inot', a), c)), ('bitfield_select', a, b, c), 'options->has_bitfield_select'),
-   (('ixor', ('iand', a, b), ('iand', ('inot', a), c)), ('bitfield_select', a, b, c), 'options->has_bitfield_select'),
    (('ixor', ('iand', a, ('ixor', b, c)), c), ('bitfield_select', a, b, c), 'options->has_bitfield_select'),
 
-   # The patterns above could create 1bit bitfield_select, but that's really just bcsel.
+   # Other patterns could create 1bit bitfield_select, but that's really just bcsel.
    (('bitfield_select@1', a, b, c), ('bcsel', a, b, c)),
+
+   # Canonicalize bitfield_select with constant mask for better CSE
+   # The chosen canonicalizion prefers positive constants because AMD
+   # has more inline constants for those.
+   (('bitfield_select', '#a(int)', b, c), ('bitfield_select', ('inot', a), c, b), when('a < 0')),
 
    # Note that these opcodes are defined to only use the five least significant bits of 'offset' and 'bits'
    (('ubfe', 'value', 'offset', ('iand', 31, 'bits')), ('ubfe', 'value', 'offset', 'bits')),
@@ -2724,13 +2769,24 @@ optimizations.extend([
     'options->lower_extract_word'),
 
     (('pack_unorm_2x16', 'v'),
-     ('pack_uvec2_to_uint',
-        ('f2u32', ('fround_even', ('fmul', ('fsat', 'v'), 65535.0)))),
-     'options->lower_pack_unorm_2x16'),
+     ('ior',
+        ('f2u32(vec2).x', ('fround_even', ('fmul', ('fsat', 'v'), 65535.0))),
+        ('ishl', ('f2u32(vec2).y', ('fround_even', ('fmul', ('fsat', 'v'), 65535.0))), 16)),
+     'options->lower_pack_unorm_2x16 && !options->vectorize_vec2_16bit'),
+
+    (('pack_unorm_2x16', 'v'),
+     ('pack_32_2x16',
+        ('f2u16', ('fround_even', ('fmul', ('fsat', 'v'), 65535.0)))),
+     'options->lower_pack_unorm_2x16 && options->vectorize_vec2_16bit'),
 
     (('pack_unorm_4x8', 'v'),
-     ('pack_uvec4_to_uint',
-        ('f2u32', ('fround_even', ('fmul', ('fsat', 'v'), 255.0)))),
+     ('ior',
+      ('ior',
+        ('f2u32(vec4).x', ('fround_even', ('fmul', ('fsat', 'v'), 255.0))),
+        ('ishl', ('f2u32(vec4).y', ('fround_even', ('fmul', ('fsat', 'v'), 255.0))), 8)),
+      ('ior',
+        ('ishl', ('f2u32(vec4).z', ('fround_even', ('fmul', ('fsat', 'v'), 255.0))), 16),
+        ('ishl', ('f2u32(vec4).w', ('fround_even', ('fmul', ('fsat', 'v'), 255.0))), 24))),
      'options->lower_pack_unorm_4x8 && !options->has_pack_32_4x8'),
 
     (('pack_unorm_4x8', 'v'),
@@ -2739,13 +2795,24 @@ optimizations.extend([
      'options->lower_pack_unorm_4x8 && options->has_pack_32_4x8'),
 
     (('pack_snorm_2x16', 'v'),
-     ('pack_uvec2_to_uint',
-        ('f2i32', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 32767.0)))),
-     'options->lower_pack_snorm_2x16'),
+     ('ior',
+        ('extract_u16(vec2).x', ('f2i32', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 32767.0))), 0),
+        ('ishl', ('extract_u16(vec2).y', ('f2i32', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 32767.0))), 0), 16)),
+     'options->lower_pack_snorm_2x16 && !options->vectorize_vec2_16bit'),
+
+    (('pack_snorm_2x16', 'v'),
+     ('pack_32_2x16',
+        ('f2i16', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 32767.0)))),
+     'options->lower_pack_snorm_2x16 && options->vectorize_vec2_16bit'),
 
     (('pack_snorm_4x8', 'v'),
-     ('pack_uvec4_to_uint',
-        ('f2i32', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 127.0)))),
+     ('ior',
+      ('ior',
+        ('extract_u8(vec4).x', ('f2i32', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 127.0))), 0),
+        ('ishl', ('extract_u8(vec4).y', ('f2i32', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 127.0))), 0), 8)),
+      ('ior',
+        ('ishl', ('extract_u8(vec4).z', ('f2i32', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 127.0))), 0), 16),
+        ('ishl', ('extract_u8(vec4).w', ('f2i32', ('fround_even', ('fmul', ('fmin', 1.0, ('fmax', -1.0, 'v')), 127.0))), 0), 24))),
      'options->lower_pack_snorm_4x8 && !options->has_pack_32_4x8'),
 
     (('pack_snorm_4x8', 'v'),
@@ -2791,10 +2858,10 @@ optimizations.extend([
      '!nir_is_rounding_mode_rtz(info->float_controls_execution_mode, 32)'),
     (('f2u32', ('fmul', ('fmul', ('u2f32', ('extract_u8', 'a@32', b)), 0x3b808081), 255.0)),
      ('extract_u8', a, b)),
-    (('f2u32', ('fmul', ('fmin', 1.0, ('fmax', -1.0, ('fmul', ('u2f32', ('extract_i16', 'a@32', b)), 0x38000100))), 32767.0)),
+    (('f2u32', ('fmul', ('fmin', 1.0, ('fmax', -1.0, ('fmul', ('i2f32', ('extract_i16', 'a@32', b)), 0x38000100))), 32767.0)),
      ('imax', ('extract_i16', a, b), -32767),
      '!nir_is_rounding_mode_rtz(info->float_controls_execution_mode, 32)'),
-    (('f2u32', ('fmul', ('fmin', 1.0, ('fmax', -1.0, ('fmul', ('u2f32', ('extract_i8', 'a@32', b)), 0x3c010204))), 127.0)),
+    (('f2u32', ('fmul', ('fmin', 1.0, ('fmax', -1.0, ('fmul', ('i2f32', ('extract_i8', 'a@32', b)), 0x3c010204))), 127.0)),
      ('imax', ('extract_i8', a, b), -127),
      '!nir_is_rounding_mode_rtz(info->float_controls_execution_mode, 32)'),
 
@@ -2852,7 +2919,7 @@ optimizations.extend([
    (('imul24', a, '#b@32(is_neg_power_of_two)'), ('ineg', ('ishl', a, ('find_lsb', ('iabs', b)))), '!options->lower_bitops'),
    (('imul24', a, 0), (0)),
 
-   (('imul_high@16', a, b), ('i2i16', ('ishr', ('imul24_relaxed', ('i2i32', a), ('i2i32', b)), 16)), 'options->lower_mul_high16'),
+   (('imul_high@16', a, b), ('u2u16', ('ishr', ('imul24_relaxed', ('i2i32', a), ('i2i32', b)), 16)), 'options->lower_mul_high16'),
    (('umul_high@16', a, b), ('u2u16', ('ushr', ('umul24_relaxed', ('u2u32', a), ('u2u32', b)), 16)), 'options->lower_mul_high16'),
 
    # Optimize vec2 unsigned comparison predicates to usub_sat with clamp.
@@ -2876,8 +2943,6 @@ for bit_size in [8, 16, 32, 64]:
    optimizations += [
       (('bcsel', ('ult', ('iadd', a, b), a), -1, (add, a, b)), ('uadd_sat', a, b), cond),
       (('bcsel', ('uge', ('iadd', a, b), a), (add, a, b), -1), ('uadd_sat', a, b), cond),
-      (('bcsel', ('ieq', ('uadd_carry', a, b), 0), (add, a, b), -1), ('uadd_sat', a, b), cond),
-      (('bcsel', ('ine', ('uadd_carry', a, b), 0), -1, (add, a, b)), ('uadd_sat', a, b), cond),
    ]
 
 optimizations += [
@@ -2950,8 +3015,6 @@ for bit_size in [8, 16, 32, 64]:
    optimizations += [
       (('bcsel', ('ult', a, b), 0, (add, a, ('ineg', b))), ('usub_sat', a, b), cond),
       (('bcsel', ('uge', a, b), (add, a, ('ineg', b)), 0), ('usub_sat', a, b), cond),
-      (('bcsel', ('ieq', ('usub_borrow', a, b), 0), (add, a, ('ineg', b)), 0), ('usub_sat', a, b), cond),
-      (('bcsel', ('ine', ('usub_borrow', a, b), 0), 0, (add, a, ('ineg', b))), ('usub_sat', a, b), cond),
    ]
 
 # bit_size dependent lowerings
@@ -3006,15 +3069,28 @@ for t in ['int', 'uint', 'float', 'bool']:
 # upcasts where the type differs from the other cast
 for N, M in itertools.product(type_sizes('uint'), type_sizes('uint')):
    if N < M:
-      # The outer cast is a down-cast.  It doesn't matter what the size of the
-      # argument of the inner cast is because we'll never been in the upcast
-      # of downcast case.  Regardless of types, we'll always end up with y2yN
-      # in the end.
-      for x, y in itertools.product(['i', 'u'], ['i', 'u']):
-         x2xN = '{0}2{0}{1}'.format(x, N)
-         y2yM = '{0}2{0}{1}'.format(y, M)
-         y2yN = '{0}2{0}{1}'.format(y, N)
-         optimizations.append(((x2xN, (y2yM, a)), (y2yN, a)))
+      # Down-casts are always in the u2uN form
+      u2uN = 'u2u{0}'.format(N)
+
+      if N == 1:
+         for y in ['i', 'u']:
+            y2yM = '{0}2{0}{1}'.format(y, M)
+            optimizations.append(((u2uN, (y2yM, a)), (u2uN, a)))
+         continue
+
+      u2uM = 'u2u{0}'.format(M)
+      optimizations.append(((u2uN, (u2uM, a)), (u2uN, a)))
+
+      for P in type_sizes('uint'):
+         if P > M:
+            continue
+
+         # Keep the sign extension for down-casts of signed up-casts.
+         res = u2uN if P >= N else 'i2i{0}'.format(N)
+
+         i2iM = 'i2i{0}'.format(M)
+         aP = 'a@{0}'.format(P)
+         optimizations.append(((u2uN, (i2iM, aP)), (res, a)))
    elif N > M:
       # If the outer cast is an up-cast, we have to be more careful about the
       # size of the argument of the inner cast and with types.  In this case,
@@ -3117,16 +3193,6 @@ for t in ['int', 'uint', 'float']:
                           ('ior', (xge, a, xN_max), (xge, (x2xN, a), b))), cond),
             ]
 
-# Convert masking followed by signed downcast to just unsigned downcast
-optimizations += [
-    (('i2i32', ('iand', 'a@64', 0xffffffff)), ('u2u32', a)),
-    (('i2i16', ('iand', 'a@32', 0xffff)), ('u2u16', a)),
-    (('i2i16', ('iand', 'a@64', 0xffff)), ('u2u16', a)),
-    (('i2i8', ('iand', 'a@16', 0xff)), ('u2u8', a)),
-    (('i2i8', ('iand', 'a@32', 0xff)), ('u2u8', a)),
-    (('i2i8', ('iand', 'a@64', 0xff)), ('u2u8', a)),
-]
-
 # Optimize fmin/fmax with constant followed by conversion to 16bit
 # Assume 16bit fmin/fmax is faster.
 for f2f16 in ['f2f16', 'f2f16_rtz', 'f2f16_rtne']:
@@ -3185,7 +3251,6 @@ for N in [16, 32]:
 
         aN = 'a@' + str(N)
         u2uM = 'u2u{0}'.format(M)
-        i2iM = 'i2i{0}'.format(M)
 
         for x in ['u', 'i']:
             x2xN = '{0}2{0}{1}'.format(x, N)
@@ -3202,7 +3267,6 @@ for N in [16, 32]:
             bcsel_M_bits = 'bcsel(only_lower_{0}_bits_used)'.format(M)
             optimizations += [
                 ((bcsel_M_bits, c, (x2xN, (u2uM, aN)), b), ('bcsel', c, a, b)),
-                ((bcsel_M_bits, c, (x2xN, (i2iM, aN)), b), ('bcsel', c, a, b)),
                 ((bcsel_M_bits, c, (extract_xM, aN, 0), b), ('bcsel', c, a, b)),
             ]
 
@@ -3210,9 +3274,19 @@ for N in [16, 32]:
                 op_M_bits = '{0}(only_lower_{1}_bits_used)'.format(op, M)
                 optimizations += [
                     ((op_M_bits, (x2xN, (u2uM, aN)), b), (op, a, b)),
-                    ((op_M_bits, (x2xN, (i2iM, aN)), b), (op, a, b)),
                     ((op_M_bits, (extract_xM, aN, 0), b), (op, a, b)),
                 ]
+
+# Match some manual extract_u8's seen in llama.cpp
+for shift in [0, 8, 16, 24]:
+    mask = ('iand', 'a@32', 0x0f0f0f0f)
+    src = mask if shift == 0 else ('ushr', mask, shift)
+    optimizations += [
+        # Remove unnecessary sign extension.
+        (('i2i32', ('u2u8', src)), ('ubitfield_extract', a, shift, 4)),
+        (('u2u32', ('u2u8', src)), ('ubitfield_extract', a, shift, 4)),
+        (('u2u8', src), ('u2u8', ('ubitfield_extract', a, shift, 4))),
+    ]
 
 def fexp2i(exp, bits):
    # Generate an expression which constructs value 2.0^exp or 0.0.
@@ -3226,7 +3300,7 @@ def fexp2i(exp, bits):
    # If exp is the lowest value in the valid range, a value of 0.0 is
    # constructed.  Otherwise, the value 2.0^exp is constructed.
    if bits == 16:
-      return ('i2i16', ('ishl', ('iadd', exp, 15), 10))
+      return ('u2u16', ('ishl', ('iadd', exp, 15), 10))
    elif bits == 32:
       return ('ishl', ('iadd', exp, 127), 23)
    elif bits == 64:
@@ -3328,6 +3402,27 @@ optimizations += [(bitfield_reverse_xcom2('x@32'), ('bitfield_reverse', 'x'), '!
 optimizations += [(bitfield_reverse_ue4('x@32'), ('bitfield_reverse', 'x'), '!options->lower_bitfield_reverse')]
 optimizations += [(bitfield_reverse_cp2077('x@32'), ('bitfield_reverse', 'x'), '!options->lower_bitfield_reverse')]
 
+# Create bitfield_select or bfi from (a & b) | (~a & c).
+# Instead of an or, xor and add can also be used to combine disjoint masks
+# These patterns must be after the bitfield_reverse patterns above
+for or_op in ['ior', 'ixor', 'iadd']:
+    optimizations.extend([
+       # Only bitfield_select can be used for the non constant case, because it doesn't shift.
+       ((or_op, ('iand', a, b), ('iand', ('inot', a), c)), ('bitfield_select', a, b, c), 'options->has_bitfield_select'),
+
+       # extracts are special iands
+       ((or_op, ('extract_u8', a, 0), ('iand', b, ~0xff)), ('bitfield_select', 0xff, a, b), 'options->has_bitfield_select'),
+       ((or_op, ('extract_u16', a, 0), ('iand', b, ~0xffff)), ('bitfield_select', 0xffff, a, b), 'options->has_bitfield_select'),
+       ((f'{or_op}@32', ('extract_u8', a, 0), ('iand', b, ~0xff)), ('bfi', 0xff, a, b), 'options->has_bfi'),
+       ((f'{or_op}@32', ('extract_u16', a, 0), ('iand', b, ~0xffff)), ('bfi', 0xffff, a, b), 'options->has_bfi'),
+
+       ((or_op, ('iand', '#a(uint)', b), ('iand', '#c(uint)', d)), ('bitfield_select', a, b, d), 'options->has_bitfield_select',
+        when('(a ^ c) == u_uintN_max(b->bit_size)')),
+       ((f'{or_op}@32', ('iand', '#a(uint)', b), ('iand', '#c(uint)', d)), ('bfi', a, b, d), 'options->has_bfi',
+        when('(a ^ c) == u_uintN_max(b->bit_size) && (a & 0x1)')),
+    ])
+
+
 # VKD3D-Proton DXBC f32 to f16 conversion implements a float conversion using PackHalf2x16.
 # Because the spec does not specify a rounding mode or behaviour regarding infinity,
 # it emits a sequence to ensure D3D-like behaviour for infinity.
@@ -3336,10 +3431,9 @@ optimizations += [(bitfield_reverse_cp2077('x@32'), ('bitfield_reverse', 'x'), '
 # Input is f32, output is u32 that has the f16 packed into its low bits.
 def vkd3d_proton_packed_f2f16_rtz_lo(a, abs_a):
     packed_half = ('pack_half_2x16_rtz_split', a, 0)
-    packed_half_minus1 = ('iadd', packed_half, 0xffffffff)
     f32_was_not_inf = ('fneu', abs_a, 0x7f800000)
     f16_is_now_inf = ('ieq', ('iand', packed_half, 0x7fff), 0x7c00)
-    return ('bcsel', ('iand', f32_was_not_inf, f16_is_now_inf), packed_half_minus1, packed_half)
+    return ('iadd', packed_half, ('ineg', ('b2i', ('iand', f32_was_not_inf, f16_is_now_inf))))
 
 optimizations += [
    (vkd3d_proton_packed_f2f16_rtz_lo('x', ('fabs', 'x')), ('pack_half_2x16_rtz_split', 'x', 0)),
@@ -3498,18 +3592,15 @@ optimizations.extend([
      'options->lower_fquantize2f16'),
     ])
 
-for s in range(0, 31):
-    mask = 0xffffffff << s
-
-    # bfi is ((mask & ...) | (~mask & ...)). Since the two sources of the ior
-    # will never both have the same bits set, replacing the ior with an iadd
-    # is safe (i.e., a carry out of a bit can never be generated). The iadd is
-    # more likely to participate in other optimization patterns (e.g., iadd of
-    # constant reassociation)
-    optimizations.extend([
-        (('bfi', mask, a, '#b'), ('iadd', ('ishl', a, s), ('iand', b, ~mask)),
-         'options->avoid_ternary_with_two_constants'),
-    ])
+# bfi is ((mask & ...) | (~mask & ...)). Since the two sources of the ior
+# will never both have the same bits set, replacing the ior with an iadd
+# is safe (i.e., a carry out of a bit can never be generated). The iadd is
+# more likely to participate in other optimization patterns (e.g., iadd of
+# constant reassociation)
+optimizations.extend([
+    (('bfi', '#a(uint)', b, '#c(uint)'), ('iadd', ('ishl', b, ('find_lsb', a)), ('iand', c, ('inot', a))),
+     'options->avoid_ternary_with_two_constants', when('a != 0 && (uint32_t)a == UINT32_MAX << (ffs(a) - 1)')),
+])
 
 # NaN propagation: Binary opcodes. If any operand is NaN, replace it with NaN.
 # (unary opcodes with NaN are evaluated by nir_opt_constant_folding, not here)
@@ -3641,11 +3732,29 @@ late_optimizations = [
    #      a == -b      true             true        false    false
    #  (a+b) != 0       true             true        true     true
    #      a != -b      false            false       true     true
+   #
+   #  For ordered/unordered counterparts:
+   #
+   #               a=Inf, b=-Inf   a=-Inf, b=Inf    a=NaN    b=NaN
+   #  (a+b) <u 0       true             true        true     true
+   #      a <u -b      false            false       true     true
+   #  (a+b) >=u 0      true             true        true     true
+   #      a >=u -b     true             true        true     true
+   #  (a+b) ==u 0      true             true        true     true
+   #      a ==u -b     true             true        true     true
+   #  (a+b) !=o 0      false            false       false    false
+   #      a !=o -b     false            false       false    false
    (('flt', ('fadd(is_used_once)', a, b),  0.0), ('flt',          a, ('fneg', b))),
    (('flt', 0.0, ('fadd(is_used_once)', a, b) ), ('flt', ('fneg', a),         b)),
+   (('fltu', ('fadd(is_used_once,ninf)', a, b),  0.0), ('fltu',          a, ('fneg', b))),
+   (('fltu', 0.0, ('fadd(is_used_once,ninf)', a, b) ), ('fltu', ('fneg', a),         b)),
    (('fge', ('fadd(is_used_once,ninf)', a, b),  0.0), ('fge',          a, ('fneg', b))),
    (('fge', 0.0, ('fadd(is_used_once,ninf)', a, b) ), ('fge', ('fneg', a),         b)),
+   (('fgeu', ('fadd(is_used_once)', a, b),  0.0), ('fgeu',          a, ('fneg', b))),
+   (('fgeu', 0.0, ('fadd(is_used_once)', a, b) ), ('fgeu', ('fneg', a),         b)),
    (('feq', ('fadd(is_used_once,ninf)', a, b), 0.0), ('feq', a, ('fneg', b))),
+   (('fequ', ('fadd(is_used_once)', a, b), 0.0), ('fequ', a, ('fneg', b))),
+   (('fneo', ('fadd(is_used_once)', a, b), 0.0), ('fneo', a, ('fneg', b))),
    (('fneu', ('fadd(is_used_once,ninf)', a, b), 0.0), ('fneu', a, ('fneg', b))),
 
    # If either source must be finite, then the original (a+b) cannot produce
@@ -3653,6 +3762,8 @@ late_optimizations = [
    # result if b is NaN. Therefore, the replacements are exact.
    (('fge', ('fadd(is_used_once)', 'a(is_finite)', b),  0.0), ('fge',          a, ('fneg', b))),
    (('fge', 0.0, ('fadd(is_used_once)', 'a(is_finite)', b) ), ('fge', ('fneg', a),         b)),
+   (('fltu', ('fadd(is_used_once)', 'a(is_finite)', b),  0.0), ('fltu',          a, ('fneg', b))),
+   (('fltu', 0.0, ('fadd(is_used_once)', 'a(is_finite)', b) ), ('fltu', ('fneg', a),         b)),
    (('feq',  ('fadd(is_used_once)', 'a(is_finite)', b), 0.0), ('feq',  a, ('fneg', b))),
    (('fneu', ('fadd(is_used_once)', 'a(is_finite)', b), 0.0), ('fneu', a, ('fneg', b))),
 
@@ -3712,8 +3823,12 @@ late_optimizations = [
    # Since b2i(inot(a)) == 1 - b2i(a), 1 - b2i(inot(a)) == b2i(a).
    (('iadd3', a,          ('b2i', ('inot', b)),  -1), ('iadd', a, ('ineg', ('b2i', b)))),
    (('iadd3', a, ('ineg', ('b2i', ('inot', b))),  1), ('iadd', a,          ('b2i', b) )),
-   (('iadd', a, ('ineg', ('b2i', ('inot', b)))), ('iadd3', a,          ('b2i', b) , -1), 'options->has_iadd3'),
-   (('iadd', a,          ('b2i', ('inot', b)) ), ('iadd3', a, ('ineg', ('b2i', b)),  1), 'options->has_iadd3'),
+   (('iadd@16', a, ('ineg', ('b2i', ('inot', b)))), ('iadd3', a,          ('b2i', b) , -1), 'options->has_iadd3'),
+   (('iadd@16', a,          ('b2i', ('inot', b)) ), ('iadd3', a, ('ineg', ('b2i', b)),  1), 'options->has_iadd3'),
+   (('iadd@32', a, ('ineg', ('b2i', ('inot', b)))), ('iadd3', a,          ('b2i', b) , -1), 'options->has_iadd3'),
+   (('iadd@32', a,          ('b2i', ('inot', b)) ), ('iadd3', a, ('ineg', ('b2i', b)),  1), 'options->has_iadd3'),
+   (('iadd@64', a, ('ineg', ('b2i', ('inot', b)))), ('iadd3', a,          ('b2i', b) , -1), 'options->has_iadd3 && !(options->lower_int64_options & nir_lower_iadd3_64)'),
+   (('iadd@64', a,          ('b2i', ('inot', b)) ), ('iadd3', a, ('ineg', ('b2i', b)),  1), 'options->has_iadd3 && !(options->lower_int64_options & nir_lower_iadd3_64)'),
 ]
 
 for int_sz in (8, 16, 32):
@@ -3858,18 +3973,20 @@ late_optimizations.extend([
    (('fge', ('fsat(is_used_once)', a), 1.0), ('fge', a, 1.0)),
 
    (('fge', ('fmin(is_used_once,nnan)', ('fadd(is_used_once)', a, b), ('fadd', c, d)), 0.0), ('iand', ('fge', a, ('fneg', b)), ('fge', c, ('fneg', d)))),
+])
 
-   (('flt', ('fneg', a), ('fneg', b)), ('flt', b, a)),
-   (('fge', ('fneg', a), ('fneg', b)), ('fge', b, a)),
-   (('feq', ('fneg', a), ('fneg', b)), ('feq', b, a)),
-   (('fneu', ('fneg', a), ('fneg', b)), ('fneu', b, a)),
-   (('flt', ('fneg', a), '#b'), ('flt', ('fneg', b), a)),
-   (('flt', '#b', ('fneg', a)), ('flt', a, ('fneg', b))),
-   (('fge', ('fneg', a), '#b'), ('fge', ('fneg', b), a)),
-   (('fge', '#b', ('fneg', a)), ('fge', a, ('fneg', b))),
-   (('fneu', ('fneg', a), '#b'), ('fneu', ('fneg', b), a)),
-   (('feq', '#b', ('fneg', a)), ('feq', a, ('fneg', b))),
+for cmp in ['flt', 'fltu', 'fge', 'fgeu', 'feq', 'fequ', 'fneo', 'fneu']:
+   late_optimizations.extend([
+      ((cmp, ('fneg', a), ('fneg', b)), (cmp, b, a)),
+      ((cmp, ('fneg', a), '#b'), (cmp, ('fneg', b), a)),
+   ])
 
+for cmp in ['flt', 'fltu', 'fge', 'fgeu']:
+   late_optimizations.extend([
+      ((cmp, '#b', ('fneg', a)), (cmp, a, ('fneg', b))),
+   ])
+
+late_optimizations.extend([
    (('ior', a, a), a),
    (('iand', a, a), a),
 
@@ -3884,14 +4001,16 @@ late_optimizations.extend([
 
    (('~flrp', ('fadd(is_used_once)', a, b), ('fadd(is_used_once)', a, c), d), ('fadd', ('flrp', b, c, d), a)),
 
-   # Approximate handling of fround_even for DX9 addressing from gallium nine on
-   # DX9-class hardware with no proper fround support.  This is in
-   # late_optimizations so that the is_integral() opts in the main pass get a
-   # chance to eliminate the fround_even first.
-   (('fround_even', a), ('bcsel',
-                         ('feq', ('ffract', a), 0.5),
-                         ('fadd', ('ffloor', ('fadd', a, 0.5)), 1.0),
-                         ('ffloor', ('fadd', a, 0.5))), 'options->lower_fround_even'),
+   # Lower roundEven for hardware without a native round instruction.
+   # Round to the nearest integer using ffloor and ffract, and on a half break
+   # the tie towards the even neighbour. Kept in late_optimizations so that
+   # is_integral() can remove the roundEven first.
+   (('fround_even', a), ('fadd', ('ffloor', a),
+                         ('bcsel', ('flt', 0.5, ('ffract', a)),
+                          1.0,
+                          ('bcsel', ('feq', ('ffract', a), 0.5),
+                           ('fmul', ('ffract', ('fmul', ('ffloor', a), 0.5)), 2.0),
+                           0.0))), 'options->lower_fround_even'),
 
    # A similar operation could apply to any ffma(#a, b, #(-a/2)), but this
    # particular operation is common for expanding values stored in a texture
@@ -4068,7 +4187,6 @@ late_optimizations += [
 for N in [16, 32]:
     aN = 'a@{0}'.format(N)
     u2uM = 'u2u{0}'.format(M)
-    i2iM = 'i2i{0}'.format(M)
 
     for x in ['u', 'i']:
         x2xN = '{0}2{0}{1}'.format(x, N)
@@ -4077,21 +4195,21 @@ for N in [16, 32]:
 
         late_optimizations.extend([
             ((x2xN, ('u2u8', aN)), (extract_x8, a, 0), '!options->lower_extract_byte'),
-            ((x2xN, ('i2i8', aN)), (extract_x8, a, 0), '!options->lower_extract_byte'),
         ])
 
         if N > 16:
             late_optimizations.extend([
                 ((x2xN, ('u2u16', aN)), (extract_x16, a, 0), '!options->lower_extract_word'),
-                ((x2xN, ('i2i16', aN)), (extract_x16, a, 0), '!options->lower_extract_word'),
             ])
 
-# Byte insertion
-late_optimizations.extend([(('ishl', ('extract_u8', 'a@32', 0), 8 * i), ('insert_u8', a, i), '!options->lower_insert_byte') for i in range(1, 4)])
-late_optimizations.extend([(('iand', ('ishl', 'a@32', 8 * i), 0xff << (8 * i)), ('insert_u8', a, i), '!options->lower_insert_byte') for i in range(1, 4)])
-late_optimizations.append((('ishl', 'a@32', 24), ('insert_u8', a, 3), '!options->lower_insert_byte'))
-
 late_optimizations += [
+   # Byte insertion
+   (('ishl', ('extract_u8', 'a@32', 0), '#b(uint)'), ('insert_u8', a, ('udiv', b, 8)),
+    '!options->lower_insert_byte', when('b != 0 && b < 32 && b % 8 == 0'), TestStatus.UNSUPPORTED),
+   (('iand', ('ishl', 'a@32','#b(uint)'), '#c(uint)'), ('insert_u8', a, ('udiv', b, 8)),
+    '!options->lower_insert_byte', when('b != 0 && b < 32 && b % 8 == 0 && c == 0xff << b'), TestStatus.UNSUPPORTED),
+   (('ishl', 'a@32', 24), ('insert_u8', a, 3), '!options->lower_insert_byte'),
+
    # Word insertion
    (('ishl', 'a@32', 16), ('insert_u16', a, 1), '!options->lower_insert_word'),
 
@@ -4163,7 +4281,6 @@ late_optimizations += [
   (('f2fmp', a), ('f2f16', a), "!options->preserve_mediump", TestStatus.UNSUPPORTED),
   (('f2imp', a), ('f2i16', a), "!options->preserve_mediump", TestStatus.UNSUPPORTED),
   (('f2ump', a), ('f2u16', a), "!options->preserve_mediump", TestStatus.UNSUPPORTED),
-  (('i2imp', a), ('i2i16', a), "!options->preserve_mediump", TestStatus.UNSUPPORTED),
   (('i2fmp', a), ('i2f16', a), "!options->preserve_mediump", TestStatus.UNSUPPORTED),
   (('i2imp', a), ('u2u16', a), "!options->preserve_mediump", TestStatus.UNSUPPORTED),
   (('u2fmp', a), ('u2f16', a), "!options->preserve_mediump", TestStatus.UNSUPPORTED),
@@ -4203,19 +4320,28 @@ late_optimizations += [
 distribute_src_mods = [
    # Try to remove some spurious negations rather than pushing them down.
    (('fmul', ('fneg', a), ('fneg', b)), ('fmul', a, b)),
+   (('fmulz', ('fneg', a), ('fneg', b)), ('fmulz', a, b)),
    (('ffma', ('fneg', a), ('fneg', b), c), ('ffma', a, b, c)),
+   (('ffmaz', ('fneg', a), ('fneg', b), c), ('ffmaz', a, b, c)),
+   (('fmad', ('fneg', a), ('fneg', b), c), ('fmad', a, b, c)),
+   (('fmadz', ('fneg', a), ('fneg', b), c), ('fmadz', a, b, c)),
    (('fdot2_replicated', ('fneg', a), ('fneg', b)), ('fdot2_replicated', a, b)),
    (('fdot3_replicated', ('fneg', a), ('fneg', b)), ('fdot3_replicated', a, b)),
    (('fdot4_replicated', ('fneg', a), ('fneg', b)), ('fdot4_replicated', a, b)),
    (('fneg(is_only_used_as_float)', ('fneg', a)), a),
 
    (('fneg', ('fmul(is_used_once)', a, b)), ('fmul', ('fneg', a), b)),
+   (('fneg', ('fmulz(is_used_once,nsz)', a, b)), ('fmulz', ('fneg', a), b)),
    (('fneg', ('fmul_rtz(is_used_once)', a, b)), ('fmul_rtz', ('fneg', a), b)),
    (('fabs', ('fmul(is_used_once)', a, b)), ('fmul', ('fabs', a), ('fabs', b))),
+   (('fabs', ('fmulz(is_used_once)', a, b)), ('fmulz', ('fabs', a), ('fabs', b))),
    (('fabs', ('fmul_rtz(is_used_once)', a, b)), ('fmul_rtz', ('fabs', a), ('fabs', b))),
 
    (('fneg', ('ffma(is_used_once,nsz)', a, b, c)), ('ffma', ('fneg', a), b, ('fneg', c))),
-   (('fneg', ('flrp(is_used_once)', a, b, c)), ('flrp', ('fneg', a), ('fneg', b), c), 'true', TestStatus.XFAIL), # XFAIL is -flrp(0, -1, 0) is 0.0 instead of -0.0
+   (('fneg', ('ffmaz(is_used_once,nsz)', a, b, c)), ('ffmaz', ('fneg', a), b, ('fneg', c))),
+   (('fneg', ('fmad(is_used_once,nsz)', a, b, c)), ('fmad', ('fneg', a), b, ('fneg', c))),
+   (('fneg', ('fmadz(is_used_once,nsz)', a, b, c)), ('fmadz', ('fneg', a), b, ('fneg', c))),
+   (('fneg', ('flrp(is_used_once,nsz)', a, b, c)), ('flrp', ('fneg', a), ('fneg', b), c), 'true'),
    (('fneg', ('fadd(is_used_once,nsz)', a, b)), ('fadd', ('fneg', a), ('fneg', b))),
 
    # Note that fmin <-> fmax.  I don't think there is a way to distribute
@@ -4223,17 +4349,34 @@ distribute_src_mods = [
    (('fneg', ('fmin(is_used_once)', a, b)), ('fmax', ('fneg', a), ('fneg', b))),
    (('fneg', ('fmax(is_used_once)', a, b)), ('fmin', ('fneg', a), ('fneg', b))),
 
-   (('fneg', ('fdot2_replicated(is_used_once)', a, b)), ('fdot2_replicated', ('fneg', a), b), 'true', TestStatus.XFAIL), # -fdot2(-1, 0) replacement produces 0 instead of -0.
-   (('fneg', ('fdot3_replicated(is_used_once)', a, b)), ('fdot3_replicated', ('fneg', a), b), 'true', TestStatus.XFAIL),
-   (('fneg', ('fdot4_replicated(is_used_once)', a, b)), ('fdot4_replicated', ('fneg', a), b), 'true', TestStatus.XFAIL),
+   (('fneg', ('fdot2_replicated(is_used_once,nsz)', a, b)), ('fdot2_replicated', ('fneg', a), b), 'true'),
+   (('fneg', ('fdot3_replicated(is_used_once,nsz)', a, b)), ('fdot3_replicated', ('fneg', a), b), 'true'),
+   (('fneg', ('fdot4_replicated(is_used_once,nsz)', a, b)), ('fdot4_replicated', ('fneg', a), b), 'true'),
 
    # fdph works mostly like fdot, but to get the correct result, the negation
    # must be applied to the second source.
-   (('fneg', ('fdph_replicated(is_used_once)', a, b)), ('fdph_replicated', a, ('fneg', b)), 'true', TestStatus.XFAIL),
+   (('fneg', ('fdph_replicated(is_used_once,nsz)', a, b)), ('fdph_replicated', a, ('fneg', b)), 'true'),
+
+   (('fneg', ('frcp(is_used_once)', a)), ('frcp', ('fneg', a))),
+   (('fabs', ('frcp(is_used_once)', a)), ('frcp', ('fabs', a))),
+
+   (('fneg', ('fceil(is_used_once)', a)), ('ffloor', ('fneg', a))),
+   (('fneg', ('ffloor(is_used_once)', a)), ('fceil', ('fneg', a))),
+   (('fneg', ('ftrunc(is_used_once)', a)), ('ftrunc', ('fneg', a))),
+   (('fabs', ('ftrunc(is_used_once)', a)), ('ftrunc', ('fabs', a))),
+   (('fneg', ('fround_even(is_used_once)', a)), ('fround_even', ('fneg', a))),
+   (('fabs', ('fround_even(is_used_once)', a)), ('fround_even', ('fabs', a))),
+
 
    (('fneg', ('fsign(is_used_once)', a)), ('fsign', ('fneg', a))),
    (('fabs', ('fsign(is_used_once)', a)), ('fsign', ('fabs', a))),
+
+   # Immediately clean up some of the src mods that might have been distributed
+   # to be next to each other.  fneg(fneg(x)) is handled above.
+   (('fabs', ('fneg', a)), ('fabs', a)),
+   (('fabs', ('fabs', a)), ('fabs', a)),
 ]
+
 
 # Reassociate multiplication of mat*mat*vec. The typical case of
 # mat4*mat4*vec4 is 80 scalar multiplications, but mat4*(mat4*vec4) is only 32.

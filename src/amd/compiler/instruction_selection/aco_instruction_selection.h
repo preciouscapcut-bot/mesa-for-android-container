@@ -155,7 +155,7 @@ struct isel_context {
 
    /* NIR range analysis. */
    struct hash_table* range_ht;
-   struct hash_table* numlsb_ht;
+   nir_signed_range_state* signed_ht;
    nir_fp_analysis_state fp_class_ht;
 
    Temp arg_temps[AC_MAX_ARGS];
@@ -275,10 +275,11 @@ Temp as_vgpr(isel_context* ctx, Temp val);
 Temp emit_extract_vector(isel_context* ctx, Temp src, uint32_t idx, RegClass dst_rc);
 void emit_split_vector(isel_context* ctx, Temp vec_src, unsigned num_components);
 void expand_vector(isel_context* ctx, Temp vec_src, Temp dst, unsigned num_components,
-                   unsigned mask, bool zero_padding = false);
+                   unsigned mask, bool zero_padding = false, bool unpacked_d16 = false);
 Temp convert_int(isel_context* ctx, Builder& bld, Temp src, unsigned src_bits, unsigned dst_bits,
                  bool sign_extend, Temp dst = Temp());
 Temp convert_pointer_to_64_bit(isel_context* ctx, Temp ptr, bool non_uniform = false);
+Temp add64_32(Builder& bld, Temp src0, Operand src1, Temp dst = Temp());
 void select_vec2(isel_context* ctx, Temp dst, Temp cond, Temp then, Temp els);
 Operand load_lds_size_m0(Builder& bld);
 Temp create_vec_from_array(isel_context* ctx, Temp arr[], unsigned cnt, RegType reg_type,
@@ -286,7 +287,7 @@ Temp create_vec_from_array(isel_context* ctx, Temp arr[], unsigned cnt, RegType 
 void emit_interp_instr(isel_context* ctx, unsigned idx, unsigned component, Temp src, Temp dst,
                        Temp prim_mask, bool high_16bits);
 void emit_interp_mov_instr(isel_context* ctx, unsigned idx, unsigned component, unsigned vertex_id,
-                           Temp dst, Temp prim_mask, bool high_16bits);
+                           Temp dst, Temp prim_mask);
 std::vector<Temp> emit_pack_v1(isel_context* ctx, const std::vector<Temp>& unpacked);
 MIMG_instruction* emit_mimg(Builder& bld, aco_opcode op, std::vector<Temp> dsts, Temp rsrc,
                             Operand samp, std::vector<Temp> coords, bool disable_wqm,
@@ -301,7 +302,8 @@ struct aco_export_mrt {
 void create_fs_dual_src_export_gfx11(isel_context* ctx, const struct aco_export_mrt* mrt0,
                                      const struct aco_export_mrt* mrt1);
 Temp lanecount_to_mask(isel_context* ctx, Temp count, unsigned bit_offset);
-void emit_barrier(Builder& bld, memory_sync_info sync, sync_scope exec_scope);
+void emit_barrier(Builder& bld, memory_sync_info sync, sync_scope exec_scope,
+                  aco_opcode op = aco_opcode::p_barrier);
 void build_end_with_regs(isel_context* ctx, std::vector<Operand>& regs);
 Instruction* add_startpgm(struct isel_context* ctx, bool is_callee = false);
 void finish_program(isel_context* ctx);

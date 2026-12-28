@@ -53,18 +53,21 @@
 #define DRI_CONF_ENUM(_value,text) { .value = _value, .desc = text },
 
 #define DRI_CONF_RANGE_I(min, max)              \
+      .has_range = true,                        \
       .range = {                                \
          .start = { ._int = min },              \
          .end = { ._int = max },                \
       }                                         \
 
 #define DRI_CONF_RANGE_U64(min, max)            \
+      .has_range = true,                        \
       .range = {                                \
          .start = { ._uint64 = min },           \
          .end = { ._uint64 = max },             \
       }
 
 #define DRI_CONF_RANGE_F(min, max)              \
+      .has_range = true,                        \
       .range = {                                \
          .start = { ._float = min },            \
          .end = { ._float = max },              \
@@ -189,6 +192,10 @@
 
 #define DRI_CONF_FORCE_GLSL_VERSION(def) \
    DRI_CONF_OPT_I(force_glsl_version, def, 0, 999, \
+                  "Force a GLSL version as if it was an explicit #version line")
+
+#define DRI_CONF_DEFAULT_GLSL_VERSION(def) \
+   DRI_CONF_OPT_I(default_glsl_version, def, 0, 999, \
                   "Force a default GLSL version for shaders that lack an explicit #version line")
 
 #define DRI_CONF_ALLOW_EXTRA_PP_TOKENS(def) \
@@ -288,6 +295,11 @@
    DRI_CONF_OPT_I(override_vram_size, -1, -1, 2147483647, \
                   "Override the VRAM size advertised to the application in MiB (-1 = default)")
 
+/* 65536 is the largest size core Mesa can represent (MAX_TEXTURE_LEVELS). */
+#define DRI_CONF_LIMIT_MAX_TEXTURE_SIZE() \
+   DRI_CONF_OPT_I(limit_max_texture_size, 0, 0, 65536, \
+                  "Limit the maximum texture size advertised to the application (0 = no limit)")
+
 #define DRI_CONF_FORCE_GL_MAP_BUFFER_SYNCHRONIZED(def) \
    DRI_CONF_OPT_B(force_gl_map_buffer_synchronized, def, "Override GL_MAP_UNSYNCHRONIZED_BIT.")
 
@@ -326,9 +338,13 @@
    DRI_CONF_OPT_B(ignore_map_unsynchronized, def, \
                   "Ignore GL_MAP_UNSYNCHRONIZED_BIT, workaround for games that use it incorrectly")
 
-#define DRI_CONF_VK_LOWER_TERMINATE_TO_DISCARD(def) \
-   DRI_CONF_OPT_B(vk_lower_terminate_to_discard, def, \
-                  "Lower terminate to discard (which is implicitly demote)")
+#define DRI_CONF_ZERO_INVALIDATED_BUFFERS(def) \
+   DRI_CONF_OPT_B(zero_invalidated_buffers, def, \
+                  "Zero memory returned by glMapBufferRange with GL_MAP_INVALIDATE_*_BIT, workaround for games that rely on the undefined contents being zero")
+
+#define DRI_CONF_IGNORE_MAP_INVALIDATE_BUFFER(def) \
+   DRI_CONF_OPT_B(ignore_map_invalidate_buffer, def, \
+                  "Ignore GL_MAP_INVALIDATE_*_BIT when the range is the whole buffer, workaround for games that map a whole buffer as invalidated but only rewrite a part of it")
 
 #define DRI_CONF_LIMIT_TRIG_INPUT_RANGE(def) \
    DRI_CONF_OPT_B(limit_trig_input_range, def, \
@@ -380,6 +396,12 @@
 #define DRI_CONF_INTEL_DISABLE_THREADED_CONTEXT(def) \
    DRI_CONF_OPT_B(intel_disable_threaded_context, def, "Disable threaded context")
 
+#define DRI_CONF_INTEL_ENABLE_EFFICIENT_64BIT(def) \
+   DRI_CONF_OPT_B(intel_enable_efficient_64bit, def, "Enable efficient 64bit")
+
+#define DRI_CONF_INTEL_FORCE_PROBE \
+   DRI_CONF_OPT_S_NODEF(intel_force_probe, "Default value of INTEL_FORCE_PROBE.")
+
 /**
  * \brief Image quality-related options
  */
@@ -414,38 +436,6 @@
    DRI_CONF_OPT_B(block_on_depleted_buffers, def, \
                   "Block clients using buffer backpressure until new buffer is available to reduce latency")
 
-#define DRI_CONF_VK_WSI_FORCE_BGRA8_UNORM_FIRST(def) \
-   DRI_CONF_OPT_B(vk_wsi_force_bgra8_unorm_first, def, \
-                  "Force vkGetPhysicalDeviceSurfaceFormatsKHR to return VK_FORMAT_B8G8R8A8_UNORM as the first format")
-
-#define DRI_CONF_VK_WSI_FORCE_SWAPCHAIN_TO_CURRENT_EXTENT(def) \
-   DRI_CONF_OPT_B(vk_wsi_force_swapchain_to_current_extent, def, \
-                  "Force VkSwapchainCreateInfoKHR::imageExtent to be VkSurfaceCapabilities2KHR::currentExtent")
-
-#define DRI_CONF_VK_WSI_DISABLE_UNORDERED_SUBMITS(def) \
-   DRI_CONF_OPT_B(vk_wsi_disable_unordered_submits, def, \
-                  "Disable unordered WSI submits to workaround application synchronization bugs")
-
-#define DRI_CONF_VK_X11_OVERRIDE_MIN_IMAGE_COUNT(def) \
-   DRI_CONF_OPT_I(vk_x11_override_min_image_count, def, 0, 999, \
-                  "Override the VkSurfaceCapabilitiesKHR::minImageCount (0 = no override)")
-
-#define DRI_CONF_VK_X11_STRICT_IMAGE_COUNT(def) \
-   DRI_CONF_OPT_B(vk_x11_strict_image_count, def, \
-                  "Force the X11 WSI to create exactly the number of image specified by the application in VkSwapchainCreateInfoKHR::minImageCount")
-
-#define DRI_CONF_VK_X11_ENSURE_MIN_IMAGE_COUNT(def) \
-   DRI_CONF_OPT_B(vk_x11_ensure_min_image_count, def, \
-                  "Force the X11 WSI to create at least the number of image specified by the driver in VkSurfaceCapabilitiesKHR::minImageCount")
-
-#define DRI_CONF_VK_X11_IGNORE_SUBOPTIMAL(def) \
-   DRI_CONF_OPT_B(vk_x11_ignore_suboptimal, def, \
-                  "Force the X11 WSI to never report VK_SUBOPTIMAL_KHR")
-
-#define DRI_CONF_VK_XWAYLAND_WAIT_READY(def) \
-   DRI_CONF_OPT_B(vk_xwayland_wait_ready, def, \
-                  "Wait for fences before submitting buffers to Xwayland")
-
 #define DRI_CONF_MESA_GLTHREAD_DRIVER(def) \
    DRI_CONF_OPT_B(mesa_glthread_driver, def, \
                   "Enable offloading GL driver work to a separate thread")
@@ -457,6 +447,23 @@
 #define DRI_CONF_SHADER_SPILLING_RATE(def) \
    DRI_CONF_OPT_I(shader_spilling_rate, def, 0, 100, \
                   "Speed up shader compilation by increasing number of spilled registers after ra_allocate failure")
+
+#define DRI_CONF_INTEL_SAMPLE_D_PERFORMANCE(def) \
+   DRI_CONF_OPT_E(intel_sample_d_performance, def, 0, 3, \
+                  "Specify the value of SAMPLER_STATE::sample_d_performance on GFX35+ platforms", \
+                  DRI_CONF_ENUM(0,"Disable_sample_d_optimization") \
+                  DRI_CONF_ENUM(1,"sample_d_ignore12b") \
+                  DRI_CONF_ENUM(2,"sample_d_ignore16b") \
+                  DRI_CONF_ENUM(3,"sample_d_ignore20b"))
+
+#define DRI_CONF_INTEL_TBIMR_POLY_TRIGGER_WIDTH(def) \
+   DRI_CONF_OPT_I(intel_tbimr_poly_trigger_width, def, 0, 15, \
+                  "3DSTATE_TBIMR_TILE_PASS_INFO::Poly Trigger Width - high 4 bits of the actual value (GFX35+)")
+
+#define DRI_CONF_INTEL_TBIMR_POLY_TRIGGER_HEIGHT(def) \
+   DRI_CONF_OPT_I(intel_tbimr_poly_trigger_height, def, 0, 15, \
+                  "3DSTATE_TBIMR_TILE_PASS_INFO::Poly Trigger Height - high 4 bits of the actual value (GFX35+)")
+
 /**
  * \brief Miscellaneous configuration options
  */
@@ -504,10 +511,6 @@
 #define DRI_CONF_HEAP_MEMORY_PERCENT(def) \
    DRI_CONF_OPT_F(heap_memory_percent, def, 0.0, 1.0, \
                   "Percentage of total system memory to report as gpu heap memory (0 = driver default)")
-
-#define DRI_CONF_VK_ZERO_VRAM(def) \
-   DRI_CONF_OPT_B(vk_zero_vram, def, \
-                  "Initialize to zero all VRAM allocations")
 
 /**
  * \brief Initialization configuration options

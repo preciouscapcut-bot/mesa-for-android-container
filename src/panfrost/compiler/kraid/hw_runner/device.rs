@@ -10,7 +10,7 @@ use kraid_hw_runner_bindings::*;
 use std::ffi::CStr;
 use std::ops::Range;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::raw::c_void;
+use std::os::raw::{c_ulong, c_void};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -103,7 +103,7 @@ impl Device {
         }
     }
 
-    unsafe fn io_ctl(&self, request: u64, arg: *mut c_void) -> i32 {
+    unsafe fn io_ctl(&self, request: c_ulong, arg: *mut c_void) -> i32 {
         unsafe { drmIoctl(self.fd(), request, arg) }
     }
 
@@ -265,6 +265,14 @@ impl MemoryBuffer {
         Ok(())
     }
 
+    fn cpu_unmap(&mut self) {
+        if !self.host_addr.is_null() {
+            let res = unsafe { munmap(self.host_addr, self.size() as usize) };
+            debug_assert_eq!(res, 0, "Failed to munmap BO");
+            self.host_addr = null_mut();
+        }
+    }
+
     fn gpu_bind_immediate(&mut self, addr: u64) -> io::Result<()> {
         assert!(self.device_addr == 0, "Already bound");
 
@@ -302,6 +310,35 @@ impl MemoryBuffer {
         }
         self.device_addr = addr;
         Ok(())
+    }
+
+    fn gpu_unbind_immediate(&mut self) {
+        if self.device_addr == 0 {
+            return;
+        }
+
+        let vm_ops = [pan_kmod_vm_op {
+            type_: PAN_KMOD_VM_OP_TYPE_UNMAP,
+            va: pan_kmod_vm_op__bindgen_ty_1 {
+                start: self.device_addr,
+                size: self.size(),
+            },
+            __bindgen_anon_1: Default::default(),
+            signal: Default::default(),
+            wait: Default::default(),
+            flags: 0,
+        }];
+
+        unsafe {
+            let res = pan_kmod_vm_bind(
+                self.mem.kvm(),
+                PAN_KMOD_VM_OP_MODE_IMMEDIATE,
+                &vm_ops as *const _ as *mut _,
+                vm_ops.len().try_into().unwrap(),
+            );
+            debug_assert_eq!(res, 0, "Failed to unbind BO");
+        }
+        self.device_addr = 0;
     }
 
     fn inject_debug(&mut self, name: &CStr) {
@@ -348,6 +385,25 @@ impl MemoryBuffer {
     fn kbo(&self) -> *mut pan_kmod_bo {
         self.handle.as_ptr()
     }
+
+    pub fn data_view(&self) -> &[u8] {
+        let addr = self.host_addr() as *mut u8;
+        assert!(!addr.is_null());
+        unsafe {
+            std::slice::from_raw_parts(addr, self.size().try_into().unwrap())
+        }
+    }
+
+    pub fn data_view_mut(&mut self) -> &mut [u8] {
+        let addr = self.host_addr() as *mut u8;
+        assert!(!addr.is_null());
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                addr,
+                self.size().try_into().unwrap(),
+            )
+        }
+    }
 }
 
 impl Drop for MemoryBuffer {
@@ -362,6 +418,10 @@ impl Drop for MemoryBuffer {
                     self.size() as u32,
                 );
             }
+
+            self.gpu_unbind_immediate();
+            self.cpu_unmap();
+
             pan_kmod_bo_put(self.kbo());
         }
     }

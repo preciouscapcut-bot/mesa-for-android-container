@@ -91,7 +91,7 @@ struct gen_sub_ranges {
 
    constexpr
    const gen_sub_range&
-   operator[](std::size_t i) const
+   operator[](size_t i) const
    {
       assert(i < N);
       return ranges[i];
@@ -160,7 +160,7 @@ struct gen_ranges {
 
    constexpr
    const gen_range&
-   operator[](std::size_t i) const
+   operator[](size_t i) const
    {
       assert(i < N);
       return ranges[i];
@@ -189,12 +189,6 @@ struct gen_ranges {
 };
 
 inline bool
-gen_inst_is_send(const gen_inst *inst)
-{
-   return gen_inst_format(inst->opcode) == GEN_FORMAT_SEND;
-}
-
-inline bool
 gen_inst_is_split_send(const intel_device_info *devinfo, const gen_inst *inst)
 {
    switch (inst->opcode) {
@@ -202,6 +196,8 @@ gen_inst_is_split_send(const intel_device_info *devinfo, const gen_inst *inst)
    case GEN_OP_SENDC:
       return devinfo->ver >= 12;
 
+   case GEN_OP_SENDG:
+   case GEN_OP_SENDGC:
    case GEN_OP_SENDS:
    case GEN_OP_SENDSC:
       return true;
@@ -352,6 +348,12 @@ gen_raw_is_compact(const void *raw_bytes)
    /* Bit 29 always contains whether instruction is compacted or not. */
    const uint32_t *raw = (const uint32_t *)raw_bytes;
    return raw[0] & BITFIELD_BIT(29);
+}
+
+inline bool
+gen_region_is_scalar_or_linear(const gen_region rgn)
+{
+   return gen_region_is_scalar(rgn) || gen_region_is_linear(rgn);
 }
 
 static inline unsigned

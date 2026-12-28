@@ -1266,7 +1266,8 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 v3d_emit_gl_shader_state(v3d, info);
         }
 
-        v3d->dirty = 0;
+        /* Keep the compute state dirty until the next dispatch. */
+        v3d->dirty &= V3D_DIRTY_UNCOMPILED_COMPUTE | V3D_DIRTY_COMPTEX;
 
         /* The Base Vertex/Base Instance packet sets those values to nonzero
          * for the next draw call only.
@@ -1389,8 +1390,7 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
         if (v3d->streamout.num_targets)
            job->tf_draw_calls_queued++;
 
-        /* Increment the TF offsets by how many verts we wrote.  XXX: This
-         * needs some clamping to the buffer size.
+        /* Increment the TF offsets by how many verts we wrote.
          *
          * If primitive restart is enabled or we have a geometry shader, we
          * update it later, when we can query the device to know how many
@@ -1410,8 +1410,10 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 update_double_buffer_score(job, draws[0].count * info->instance_count);
 
         if (job->referenced_size > V3D_JOB_MAX_BO_REFERENCED_SIZE ||
-            job->submit.bo_handle_count > V3D_JOB_MAX_BO_HANDLE_COUNT) {
-                perf_debug("Flushing job with %u BOs referencing %dkb to try to free up memory\n",
+            job->submit.bo_handle_count > V3D_JOB_MAX_BO_HANDLE_COUNT ||
+            job->draw_calls_queued > V3D_JOB_MAX_DRAW_CALLS_QUEUED) {
+                perf_debug("Flushing job with %u draws, %u BOs referencing %dkb\n",
+                           job->draw_calls_queued,
                            job->submit.bo_handle_count,
                            job->referenced_size / 1024);
                 v3d_job_submit(v3d, job);
@@ -1432,7 +1434,7 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
 
         v3d_predraw_check_stage_inputs(pctx, MESA_SHADER_COMPUTE);
 
-        v3d_update_compiled_cs(v3d);
+        v3d_update_compiled_compute(v3d);
 
         if (!v3d->prog.compute->resource) {
                 mesa_loge_once("Compute shader failed to compile.  "
@@ -1873,7 +1875,7 @@ v3d_set_global_binding(struct pipe_context *pctx,
         }
 
 
-        for (unsigned i = first; i < first + count; ++i) {
+        for (unsigned i = 0; i < count; ++i) {
                 struct pipe_resource **res = util_dynarray_element(&v3d->global_buffers, struct pipe_resource *, first + i);
                 if (resources && resources[i]) {
                         struct v3d_resource *rsc = v3d_resource(resources[i]);
@@ -1891,6 +1893,7 @@ void
 v3dX(draw_init)(struct pipe_context *pctx)
 {
         pctx->draw_vbo = v3d_draw_vbo;
+        pctx->draw_vbo_buffers = util_draw_vbo_buffers;
         pctx->clear = v3d_clear;
         pctx->clear_render_target = v3d_clear_render_target;
         pctx->clear_depth_stencil = v3d_clear_depth_stencil;

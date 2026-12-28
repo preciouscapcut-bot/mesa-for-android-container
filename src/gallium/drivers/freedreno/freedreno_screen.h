@@ -63,6 +63,7 @@ struct fd_screen {
    uint32_t gmemsize_bytes;
 
    uint64_t uche_trap_base;
+   uint32_t highest_bank_bit;
 
    const struct fd_dev_id *dev_id;
    uint8_t gen;      /* GPU (major) generation */
@@ -75,6 +76,8 @@ struct fd_screen {
    bool has_timestamp;
    bool has_robustness;
    bool has_syncobj;
+   bool is_kgsl;
+   bool kgsl_dmabuf;
 
    struct {
       /* Conservative LRZ (default true) invalidates LRZ on draws with
@@ -125,6 +128,12 @@ struct fd_screen {
    struct fd_pipe *pipe;
 
    uint32_t (*layout_resource)(struct fd_resource *rsc, enum fd_layout_type type);
+   /* Stitch UV-plane layout offsets into a 2-plane YUV resource.
+    * Called after both Y and UV planes have been laid out.  Returns the
+    * combined BO size that covers both planes.
+    */
+   uint32_t (*layout_multiplanar_resource)(struct fd_resource *y_rsc,
+                                           struct fd_resource *uv_rsc);
    unsigned (*tile_mode)(const struct pipe_resource *prsc);
    bool (*layout_resource_for_handle)(struct fd_resource *rsc,
                                       struct winsys_handle *handle);

@@ -63,6 +63,7 @@ driwindows_destroy_context(struct glx_context *context)
 {
    struct driwindows_context *pcp = (struct driwindows_context *) context;
 
+   glx_display_remove_context(context);
    driReleaseDrawables(&pcp->base);
 
    free((char *) context->extensions);
@@ -107,6 +108,8 @@ static const struct glx_context_vtable driwindows_context_vtable = {
    .unbind              = driwindows_unbind_context,
    .wait_gl             = NULL,
    .wait_x              = NULL,
+   .copy_context        = __glXCopyContext,
+   .swap_buffers        = __glXSwapBuffers,
 };
 
 static struct glx_context *

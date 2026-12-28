@@ -336,6 +336,46 @@ Core Mesa environment variables
 
    see :ref:`SPIR-V Shader Replacement <spirv_replacement>`
 
+.. envvar:: MESA_APITRACE
+
+   if set to 1, records the GL, GLES, EGL, GLX, and WGL calls of the
+   process in an apitrace trace. Needs a build with ``-Dapitrace=true``. The
+   decision is made per process, so a forked child decides again, and
+   Android zygote processes are never traced.
+
+.. envvar:: MESA_GL_TRACE_FILE
+
+   the file :envvar:`MESA_APITRACE` writes to. If it names an existing
+   directory, each process writes ``<process>.<pid>.trace`` there. If it
+   is unset, apitrace picks a name from the process name. If the file
+   can't be opened, an error is logged and the process runs untraced.
+
+.. envvar:: MESA_APITRACE_FLUSH_MS
+
+   flushes the trace to the file at most this often, in milliseconds,
+   and at every swap. 0 flushes only when the buffer fills or the
+   process exits. The default is 100 on Android and 0 elsewhere.
+
+.. envvar:: MESA_APITRACE_SIGNALS
+
+   if set to 0, apitrace installs no signal handlers, or exception
+   handler on Windows, so the trace isn't flushed when the process
+   crashes. The default is 1.
+
+.. envvar:: MESA_APITRACE_IMAGE_DEDUP
+
+   if set to 0, records the contents of an EGLImage at every bind to
+   ``GL_TEXTURE_EXTERNAL_OES``, even when they didn't change since the
+   last bind. The default is 1.
+
+.. envvar:: MESA_APITRACE_PRESENT
+
+   if set to 0, doesn't record presents for processes that never swap.
+   By default, until the first real swap, a blit of the largest shared
+   texture to the window and an ``eglSwapBuffers`` or ``wglSwapBuffers``
+   are recorded each time the process stops drawing to the framebuffer
+   holding it, so replays show what was drawn.
+
 .. envvar:: MESA_VK_VERSION_OVERRIDE
 
    changes the Vulkan physical device version as returned in
@@ -405,14 +445,17 @@ Core Mesa environment variables
       * - ``ctxroll``
         - Context rolls
         - ``RADV``
+      * - ``rdp``
+        - Radeon Developer Panel connection. Implicitly enables ``rgp``.
+        - ``RADV``
 
    - Creating RMV captures requires the ``scripts/setup.sh`` script in the
      Radeon Developer Tools folder to be run beforehand
 
 .. envvar:: MESA_VK_TRACE_PER_SUBMIT
 
-   Enables per-submit capture for compute-only workload. Disabled by default
-   and only valid with MESA_VK_TRACE=rgp.
+   Enables per-submit capture which may be helpful for compute-only workloads.
+   Disabled by default and only valid with MESA_VK_TRACE=rgp.
 
 .. envvar:: MESA_VK_TRACE_FRAME
 
@@ -455,7 +498,7 @@ Core Mesa environment variables
 
    If set, overrides the global search-directories used when searching for
    drirc config files. The user-local one will still be used. Mostly useful for
-   internal debugging.
+   internal debugging. Multiple entries must be separated by ``:``.
 
 NIR passes environment variables
 --------------------------------
@@ -472,37 +515,6 @@ that wrap calls to NIR lowering/optimizations.
 .. envvar:: NIR_SKIP
 
    a comma-separated list of optimization/lowering passes to skip.
-
-Mesa Xlib driver environment variables
---------------------------------------
-
-The following are only applicable to the Mesa Xlib software driver. See
-the :doc:`Xlib software driver page <xlibdriver>` for details.
-
-.. envvar:: MESA_RGB_VISUAL
-
-   specifies the X visual and depth for RGB mode
-
-.. envvar:: MESA_BACK_BUFFER
-
-   specifies how to implement the back color buffer, either ``pixmap``
-   or ``ximage``
-
-.. envvar:: MESA_XSYNC
-
-   enable synchronous X behavior (for debugging only)
-
-.. envvar:: MESA_GLX_FORCE_ALPHA
-
-   if set, forces RGB windows to have an alpha channel.
-
-.. envvar:: MESA_GLX_DEPTH_BITS
-
-   specifies default number of bits for depth buffer.
-
-.. envvar:: MESA_GLX_ALPHA_BITS
-
-   specifies default number of bits for alpha channel.
 
 Mesa WGL driver environment variables
 -------------------------------------
@@ -594,14 +606,6 @@ Intel driver environment variables
       pass and iteration that make progress (Gfx >= 9)
    ``mesh``
       dump shader assembly for mesh shaders
-   ``no8``
-      don't generate SIMD8 fragment shader
-   ``no16``
-      suppress generation of 16-wide fragment shaders. useful for
-      debugging broken shaders
-   ``no32``
-      suppress generation of 32-wide fragment shaders. useful for
-      debugging broken shaders
    ``no-oaconfig``
       disable HW performance metric configuration, and anything
       related to i915-perf (useful when running on simulation)
@@ -616,6 +620,8 @@ Intel driver environment variables
    ``no-resource-barrier``
       disable RENDER_BARRIER instruction usage by falling back to
       PIPE_CONTROL
+   ``no-jay``
+      disable the Jay compiler and fall back to the older brw compiler
    ``optimizer``
       dump shader assembly to files at each optimization pass and
       iteration that make progress (Gfx < 9)
@@ -638,6 +644,8 @@ Intel driver environment variables
    ``sf``
       emit messages about the strips & fans unit (for old gens, includes
       the SF program)
+   ``shader-hash``
+      emit dummy MOV instructions at the end of shaders with the shader hash
    ``soft64``
       enable implementation of software 64bit floating point support
    ``sparse``
@@ -910,6 +918,54 @@ Intel driver environment variables
    If none of widths for particular shader stage was specified, then all
    widths are allowed.
 
+.. envvar:: INTEL_THREADS_PER_EU_MIN
+
+   Allows the user to specify the minimum number of threads per execution unit (EU).
+   This environment variable affects brw and jay backends on Xe3+ platforms.
+   The only valid entries for this setting are integers within the range [4, 10].
+   The reason for this is that the hardware only supports specific per-thread
+   chunks in multiples of 32 (with the exception of 224 GRFs):
+
+   Supported per-thread chunk sizes::
+
+      32 | 64 | 96 | 128 | 160 | 192 | 256
+
+   Then we have the hardware constraints of 10 threads max per EU and a max size
+   of 1024 GRFs that an EU can support.
+
+   With number of threads (T), the per-thread GRF size (G) can be determined by
+   the following equation, where we are rounding down to the nearest multiple
+   of 32::
+
+      ROUND_DOWN_TO(1024 / T, 32) = G
+
+      T = 10, G = 96  (maximum threads per EU)
+      T = 9,  G = 96  (9 threads will become 10)
+      T = 8,  G = 128
+      T = 7,  G = 128 (7 threads will become 8)
+      T = 6,  G = 160
+      T = 5,  G = 192
+      T = 4,  G = 256 (minimum threads per EU)
+
+   Note that 7 and 9 threads aren't really supported either due to the per-thread
+   chunk size constraints, so the GRF sizes will round down to the nearest size
+   32 chunk, which means that 7 threads become 8, while 9 threads become 10.
+
+   Note this variable should be used with ``MESA_SHADER_CACHE_DISABLE=true`` to
+   avoid conflicting with existing shader cache entries.
+
+.. envvar:: INTEL_THREADS_PER_EU_SET
+
+   Forces a set number of threads per EU. This overrides the default number of
+   threads per EU to the specified value, including overriding :envvar:`INTEL_THREADS_PER_EU_MIN`.
+   Otherwise, this behaves exactly as :envvar:`INTEL_THREADS_PER_EU_MIN`.
+
+.. envvar:: INTEL_THREADS_PER_EU_SRCHASH
+
+   Limits the usage of :envvar:`INTEL_THREADS_PER_EU_MIN` and :envvar:`INTEL_THREADS_PER_EU_SET` to
+   a specified shader hash. Requires ``0x`` prefix in the hash value.
+   For example: ``0xFFFFFFFF``
+
 .. envvar:: MDA_OUTPUT_DIR
 
    Directory where the mda.tar files generated when using INTEL_DEBUG=mda or ANV_DEBUG=shader-dump are
@@ -917,6 +973,10 @@ Intel driver environment variables
    use a ``NAME_PID_mda`` subdirectory, where ``NAME`` is the process name and
    ``PID`` is the process ID. If directory creation fails, use the current
    directory.
+
+   Archives being written have a unique ``.tmp-XXXXXX`` suffix before
+   ``.mda.tar`` and are renamed to their final names when closed. Incomplete
+   archives keep their temporary names and can still be inspected with ``mda``.
 
 .. envvar:: MDA_PREFIX
 
@@ -935,14 +995,12 @@ Anvil(ANV) driver environment variables
 
   Accepts the following comma-separated list of flags:
 
-  ``bindless``
-    Forces all descriptor sets to use the internal :ref:`Bindless model`
   ``desc-dirty``
     Print out what dirties descriptors
   ``experimental``
     Enable experimental features
   ``no-gpl``
-    Disables `VK_KHR_graphics_pipeline_library` support
+    Disables `VK_EXT_graphics_pipeline_library` support
   ``no-sparse``
     Disables sparse support
   ``sparse-trtt``
@@ -983,7 +1041,7 @@ Anvil(ANV) driver environment variables
 
    Specifies the size of the printf buffer.
 
-.. envvar:: ANV_QUEUE_OVERRIDE
+.. envvar:: anv_queue_override
 
    Override exposed queue families & counts. The variable is a comma
    separated list of queue overrides. To override the number queues:
@@ -994,15 +1052,15 @@ Anvil(ANV) driver environment variables
    - ``v`` is for video queues with no graphics support
    - ``b`` is for copy (blitter) queues with no graphics support
 
-   For example, ``ANV_QUEUE_OVERRIDE=gc=2,c=1`` would override the number
+   For example, ``anv_queue_override=gc=2,c=1`` would override the number
    of advertised queues to be 2 queues with graphics+compute support,
    and 1 queue with compute-only support.
 
-   ``ANV_QUEUE_OVERRIDE=c=1`` would override the number of advertised
+   ``anv_queue_override=c=1`` would override the number of advertised
    queues to include 1 queue with compute-only support, but it will
    not change the number of graphics+compute queues.
 
-   ``ANV_QUEUE_OVERRIDE=gc=0,c=1`` would override the number of
+   ``anv_queue_override=gc=0,c=1`` would override the number of
    advertised queues to include 1 queue with compute-only support, and
    it would override the number of graphics+compute queues to be 0.
 
@@ -1069,6 +1127,21 @@ Hasvk driver environment variables
 
 DRI environment variables
 -------------------------
+
+.. envvar:: MESA_DRI3_DISABLE_PRESENT_WAIT_FENCE
+
+   Controls the X11 Present wait-fence bridge and the shared KGSL
+   presentation-completion wait. The default is ``false`` for native
+   Wayland EGL contexts using KGSL on Adreno 740 (Snapdragon 8 Gen 2)
+   and for X11 contexts, including Xwayland and Termux:X11. Other
+   native Wayland EGL contexts default to ``true``.
+
+   Set ``1`` to disable both presentation mechanisms, or ``0`` to keep
+   them enabled, including the conservative KGSL completion wait on
+   native Wayland. This does not disable resource submission, OpenGL
+   synchronization objects, or EGL native fences. Disabling the wait
+   does not add an asynchronous fence handoff to the compositor; visual
+   correctness still depends on the existing buffer synchronization.
 
 .. envvar:: DRI_NO_MSAA
 
@@ -1276,6 +1349,8 @@ Rusticl environment variables
    - ``perfspam`` same as perf, but doesn't skip same warnings
    - ``program`` dumps compilation logs to stderr
    - ``sync`` waits on the GPU to complete after every event
+   - ``untyped_pointers`` enables support for SPV_KHR_untyped_pointers
+   - ``use_llvm_spirv_target`` uses the LLVM SPIR-V target instead of the SPIRV-LLVM-Translator
    - ``validate`` validates any internally generated SPIR-Vs, e.g. through compiling OpenCL C code
 
 .. envvar:: RUSTICL_MAX_WORK_GROUPS
@@ -1304,7 +1379,7 @@ Teflon environment variables
 .. envvar:: TEFLON_TEST_DATA
 
    Points to a directory containing models (``.tflite`` files) to be executed by
-   `test_teflon`. Usually, this is set to ``src/gallium/targets/teflon/tests``.
+   `test_teflon`. Usually, this is set to ``$BUILD/src/gallium/targets/teflon/tests``.
 
 .. envvar:: TEFLON_TEST_DELEGATE
 
@@ -1412,6 +1487,122 @@ VA-API environment variables
 
    enable MPEG4 for VA-API, disabled by default.
 
+termux-va bridge environment variables
+--------------------------------------
+
+The termux-va bridge forwards VA-API video decoding over a Unix socket to
+the termux-va daemon running in Termux (Android MediaCodec hardware
+decode).  See :doc:`termux-va`.
+
+.. envvar:: TERMUX_VA_BRIDGE
+
+   ``1``/``true`` forces the bridge on, ``0``/``false`` forces it off.
+   When unset, the bridge activates automatically if ``TERMUX_VA_SOCKET``
+   or ``TERMUX_VA_SOCKET_DIR`` is set, or if the default endpoint exists
+   as a socket.
+
+.. envvar:: TERMUX_VA_SOCKET
+
+   Full path of the daemon's Unix socket file, overriding the default
+   ``/tmp/termux-va/termux-va.sock`` (the container-side view of the
+   Termux ``$TMPDIR/termux-va/`` shared-tmp directory).
+
+.. envvar:: TERMUX_VA_SOCKET_DIR
+
+   Directory containing the socket; ``termux-va.sock`` is appended.
+   Takes effect when ``TERMUX_VA_SOCKET`` is unset.  The same two
+   variables are understood by the daemon itself, so one setting covers
+   both ends.
+
+.. envvar:: TERMUX_VA_GPU_BACKEND
+
+   selects how the bridge creates the underlying screen that hosts the
+   decode surfaces:
+
+   - ``auto`` (default): try the stock loader and fall back to llvmpipe.  The KGSL alias is not attempted automatically.
+   - ``kgsl``: force the KGSL Freedreno alias.  GPU submission uses
+     ``/dev/kgsl-3d0`` while the handed fd remains the control/identity fd.
+     EGL and GLX loader selection follows this value, so
+     ``MESA_LOADER_DRIVER_OVERRIDE=kgsl`` and ``FD_FORCE_KGSL=1`` are not
+     required separately.
+   - ``drm``: use stock loader selection only.
+   - ``sw``: use llvmpipe only; no GPU is needed for the CPU frame-copy paths.
+
+.. envvar:: TERMUX_VA_X11_DRI3
+
+   set to ``1``, ``true`` or ``on`` to enable the process-local DRI3 Open
+   fallback in ``libtva_drm_shim_wayland.so`` when it is preloaded. This
+   requires an X11-enabled shim build. If an X server returns ``BadMatch``
+   for a checked DRI3 Open request, the shim supplies a real descriptor for
+   ``/dev/kgsl-3d0`` so Chromium can initialize its X11 GBM device. Successful
+   replies and unrelated requests are passed through. This is disabled by
+   default and does not expose a DRM node system-wide.
+
+   On Termux:X11, use ``--use-angle=gles-egl`` to import the resulting
+   DMA-BUFs through EGL. The GLX-backed ``--use-angle=gles`` path may display
+   black native-pixmap contents even after GBM initialization succeeds.
+
+.. envvar:: TERMUX_VA_DISABLE_AVC
+
+   set to ``1``, ``true`` or ``on`` to hide the H.264/AVC profiles from
+   libva.  ``TERMUX_VA_DISABLE_H264`` is accepted as a compatibility alias.
+
+.. envvar:: TERMUX_VA_DISABLE_HEVC
+
+   set to ``1``, ``true`` or ``on`` to hide the HEVC Main profile from libva.
+
+.. envvar:: TERMUX_VA_DISABLE_VP9
+
+   set to ``1``, ``true`` or ``on`` to hide the VP9 Profile 0 profile from
+   libva.
+
+.. envvar:: TERMUX_VA_DISABLE_AV1
+
+   set to ``1``, ``true`` or ``on`` to hide the AV1 Main profile from libva.
+   This is useful when Android exposes only a software MediaCodec component
+   for AV1, so applications can use their native software decoder instead.
+
+.. envvar:: DMD_WANT_SHM
+
+   set to ``0`` to disable the memfd shared-memory frame transport
+   (zero-copy) and always receive frames inline on the socket.  The
+   ``DMD_`` prefix is kept for compatibility with the upstream protocol
+   tooling.
+
+.. envvar:: TERMUX_VA_PIPELINE_DEPTH
+
+   sets the bridge's normal pending-picture depth to a value from 2 to 32
+   (default 6).
+   When shared-memory transport is enabled, the value is clamped to the
+   daemon's ``SHM_SLOTS`` limit.
+
+.. envvar:: DMD_VA_CPU_COPY
+
+   controls how staged frames are copied into bridge surfaces.  On the KGSL
+   backend CPU-mapped writes are enabled by default to make the cache handoff
+   to a separate Vulkan/KGSL importer explicit.  Set to ``0``, ``false`` or
+   ``off`` to retain the asynchronous Gallium ``texture_subdata`` path; set
+   to any other non-empty value to force CPU copies.
+
+.. envvar:: DMD_VA_CONTIGUOUS_DMABUF
+
+   controls the NV12 surface layout exported to consumers.  Set to ``1``,
+   ``true`` or ``on`` to place both planes in one dma-buf, or to ``0`` (or any
+   other value) to retain separate plane objects.  When unset, the bridge
+   automatically selects the single-object layout for a KGSL-only container
+   that has no DRM render node; this is required by Chromium's current native
+   pixmap importer.  ``TERMUX_VA_CONTIGUOUS_DMABUF`` is an alias.
+
+.. envvar:: DMD_VA_LOG
+
+   set to ``1`` to enable the bridge's daemon-client logging on stderr.
+
+.. envvar:: LIBVA_DRIVER_NAME
+
+   set to ``termuxva`` to make libva load the bridge through the
+   ``termuxva_drv_video.so`` megadriver symlink (recommended; automatic
+   driver discovery does not know the bridge).
+
 VC4 driver environment variables
 --------------------------------
 
@@ -1428,6 +1619,15 @@ V3D/V3DV driver environment variables
    a comma-separated list of debug options. Use ``V3D_DEBUG=help`` to
    print a list of available options.
 
+.. envvar:: V3D_MAX_BO_CACHE_SIZE
+
+   if set, determines the maximum size (in Mb) of the cache with free BOs that
+   can be reused in v3d. Default value is 64Mb.
+
+.. envvar:: V3DV_MAX_BO_CACHE_SIZE
+
+   if set, determines the maximum size (in Mb) of the cache with free BOs that
+   can be reused in v3dv. Default value is 64Mb.
 
 .. _radv env-vars:
 
@@ -1454,9 +1654,6 @@ RADV driver environment variables
       dump fragment shader epilogs
    ``extra_md``
       add extra information in bo metadata to help tools (umr)
-   ``forcecompress``
-      Enables DCC,FMASK,CMASK,HTILE in situations where the driver supports it
-      but normally does not deem it beneficial.
    ``fullsync``
       synchronize all pending work after all draws/dispatches (this includes
       syncshaders but also flushes all caches)
@@ -1475,8 +1672,6 @@ RADV driver environment variables
       disable primitive binning
    ``nocache``
       disable shaders cache
-   ``nocompute``
-      disable compute queue
    ``nodcc``
       disable Delta Color Compression (DCC) on images
    ``nodisplaydcc``
@@ -1536,8 +1731,6 @@ RADV driver environment variables
       display info at startup
    ``syncshaders``
       synchronize shaders after all draws/dispatches
-   ``zerovram``
-      initialize all memory allocated in VRAM as zero
    ``vs``
       Dump vertex shaders.
    ``tcs``
@@ -1569,6 +1762,8 @@ RADV driver environment variables
    ``nocachecompat``
       disable changes to code generation which increases shader cache compatiblity
       between devices
+   ``noheap``
+      disable VK_EXT_descriptor_heap
 
 .. envvar:: RADV_QUEUE_DISABLE
 
@@ -1596,7 +1791,7 @@ RADV driver environment variables
 .. envvar:: RADV_FORCE_VRS_CONFIG_FILE
 
    similar to ``RADV_FORCE_VRS`` but allow to configure from a file. If present,
-   this supersedes ``RADV_FORCE_VRS``.
+   this supersedes ``RADV_FORCE_VRS``. This only affects GFX10.3 APUs.
 
 .. envvar:: RADV_PERFTEST
 
@@ -1633,10 +1828,6 @@ RADV driver environment variables
    ``sam``
       enable optimizations to move more driver internal objects to VRAM.
 
-   Note that bfloat16, emulate_rt, hic, sparse, transfer_queue, video_decode
-   and video_encode are deprecated and RADV_EXPERIMENTAL should be
-   used instead.
-
 .. envvar:: RADV_EXPERIMENTAL
 
    a comma-separated list of named flags, which do various things:
@@ -1646,18 +1837,21 @@ RADV driver environment variables
    ``emulate_rt``
       forces ray-tracing to be emulated in software on GFX10_3+ and enables
       rt extensions with older hardware.
-   ``heap``
-      enable experimental implementation of VK_EXT_descriptor_heap
    ``hic``
-      enable experimental implementation of VK_EXT_host_image_copy on GFX10
+      enable experimental implementation of VK_EXT_host_image_copy on GFX9
+   ``msrtss``
+      enable experimental implementation of
+      VK_EXT_multisampled_render_to_single_sampled
    ``sparse``
-      enable experimental sparse binding and sparse residency on GPUs where we don't support it by default (pre Polaris)
+      enable experimental sparse binding and sparse residency on GPUs where we don't support it by default (GFX6, GFX7-8 APUs)
    ``transfer_queue``
       enable experimental transfer queue support (GFX9+, not yet spec compliant)
    ``video_decode``
       enable experimental video decoding support on GFX6-9
    ``video_encode``
       enable experimental video encoding support on GFX6-9
+   ``elf``
+      Use the ELF format internally for shader binaries. Requires RADV to be compiled with LLVM support.
 
 .. envvar:: RADV_TEX_ANISO
 
@@ -1690,6 +1884,59 @@ RADV driver environment variables
    set the SQTT/RGP cache counters buffer size in bytes (default value is
    32MiB, the buffer is automatically resized if too small, except for
    per-submit captures)
+
+.. envvar:: RADV_SPM_COUNTERS_CONFIG
+
+   path to a config file listing custom SPM counters to collect when
+   capturing an RGP trace (``MESA_VK_TRACE=rgp``). Supported on
+   GFX10 and newer. The user is responsible for selecting block and
+   event IDs that are valid on the target ASIC.
+
+   File format (line-based)::
+
+      # comments start with '#'; C-style /* ... */ blocks are also allowed
+
+      [NAME]
+      # one or more HW counter lines:
+      COUNTER_NAME=BLOCK,EVENT_ID,INSTANCE,OP
+      ...
+
+   Section header:
+
+   * ``[NAME]`` opens a new group named ``NAME``.
+
+   ``NAME`` may optionally be wrapped in double or single quotes, which
+   lets it contain ``]`` or other characters that would otherwise be
+   reserved::
+
+      ["Memory (%)"]
+
+   HW counter line (``COUNTER_NAME=BLOCK,EVENT_ID,INSTANCE,OP``):
+
+   * ``BLOCK`` is the textual block name (e.g. ``SQ_WGP``, ``GL2C``).
+   * ``EVENT_ID`` is decimal or hex (``0x...``).
+   * ``INSTANCE`` is a decimal index or the keyword ``ALL`` to expand to
+     every hardware instance of the block.
+   * ``OP`` (``sum``, ``max`` or ``avg``) selects how the per-instance
+     values are aggregated for that counter. ``avg`` first sums the
+     per-instance values like ``sum`` and then divides by the number
+     of instances the line expanded to, which is useful when the
+     resulting value is later compared against a single-instance
+     baseline (e.g. ``CPF_PERF_SEL_STAT_BUSY``).
+
+   Each HW counter is auto-promoted to a pass-through derived item
+   shown in RGP under its group, with the same name as the counter.
+
+   Example (one group, one counter per HW instance)::
+
+      [Cache]
+      TCP_PERF_SEL_REQ=SQ_WGP,0x3,ALL,sum
+      TCP_PERF_SEL_REQ_MISS=SQ_WGP,0x12,ALL,sum
+      GL2C_PERF_SEL_REQ=GL2C,0x3,ALL,sum
+      GL2C_PERF_SEL_MISS=GL2C,0x2b,ALL,sum
+
+   Limits (per trace): up to 8 groups and 48 items total; up to 16
+   items per group.
 
 .. envvar:: RADV_TRAP_HANDLER
 
@@ -1782,6 +2029,9 @@ RADV driver environment variables
    ``full``
      mitigate the issue completely, no risk but performance might be decreased
      (default value)
+   ``full_rez``
+     mitigate the issue completely and force early-Z-then-ReZ to recover some
+     of the early-Z rejection lost by disabling HiZ
 
 RadeonSI driver environment variables
 -------------------------------------
@@ -1793,10 +2043,6 @@ RadeonSI driver environment variables
 .. envvar:: radeonsi_clamp_div_by_zero
 
    Clamp div by zero (x / 0 becomes FLT_MAX instead of NaN) (might fix rendering corruptions)
-
-.. envvar:: radeonsi_zerovram
-
-   Clear all allocated memory to 0 before usage (might fix rendering corruptions)
 
 .. envvar:: AMD_DEBUG
 
@@ -1913,6 +2159,22 @@ RadeonSI driver environment variables
    ``export_modifier``
       Export real modifier instead of DRM_FORMAT_MOD_INVALID to user. For example
       by eglExportDMABUFImageQueryMESA.
+   ``safe``
+      Disable basic optimizations.
+   ``safer``
+      Disable basic and medium optimizations.
+   ``safest``
+      Disable all optimizations.
+   ``ibcachesflush``
+      Flush all caches at the beginning of IBs.
+   ``bo_history``
+      Logs BO VA operations and CS flushes.
+   ``bo_all``
+      Always add all BOs to CS. Useful to debug VM FAULT issues.
+   ``nodma``
+      Disable SDMA-copy for DRI_PRIME.
+   ``nocompute``
+      Disable compute queues use.
 
 r600 driver environment variables
 ---------------------------------
@@ -1923,24 +2185,6 @@ r600 driver environment variables
 
    ``nocpdma``
       Disable CP DMA
-   ``nosb``
-      Disable sb backend for graphics shaders
-   ``sbcl``
-      Enable sb backend for compute shaders
-   ``sbdry``
-      Don't use optimized bytecode (just print the dumps)
-   ``sbstat``
-      Print optimization statistics for shaders
-   ``sbdump``
-      Print IR dumps after some optimization passes
-   ``sbnofallback``
-      Abort on errors instead of fallback
-   ``sbdisasm``
-      Use sb disassembler for shader dumps
-   ``sbsafemath``
-      Disable unsafe math optimizations
-   ``nirsb``
-      Enable NIR with SB optimizer
    ``tex``
       Print texture info
    ``nir``
@@ -2005,8 +2249,6 @@ r600 driver environment variables
       Disable GTT write combining
    ``check_vm``
       Check VM faults and dump debug info.
-   ``unsafemath``
-      Enable unsafe math shader optimizations
 
 .. envvar:: R600_DEBUG_COMPUTE
 
@@ -2021,6 +2263,11 @@ r600 driver environment variables
 .. envvar:: R600_HYPERZ
 
    If set to ``false``, disables HyperZ optimizations. Defaults to ``true``.
+
+.. envvar:: R600_TRACE
+
+   If set to a file, print a trace of the commmand stream.
+   For debugging only. The file will quickly become huge.
 
 .. envvar:: R600_NIR_DEBUG
 
@@ -2052,6 +2299,12 @@ r600 driver environment variables
       Log texture ops
    ``trans``
       Log generic translation messages
+
+.. envvar:: RADEON_VA
+
+   If set to ``true``, enables virtual memory.
+   Only supprted on Cayman and Aruba.
+   May reduce CPU overhead but have known issues.
 
 r300 driver environment variables
 ---------------------------------
@@ -2170,32 +2423,6 @@ PowerVR driver environment variables
    A comma-separated list of debug options. Use ``PVR_DEBUG=help`` to
    print a list of available options.
 
-.. envvar:: ROGUE_DEBUG
-
-   a comma-separated list of named flags for the Rogue compiler,
-   which do various things:
-
-   ``nir``
-      Print the input NIR to stdout.
-   ``nir_passes``
-      Print the output of each NIR pass to stdout.
-   ``ir``
-      Print the input Rogue IR to stdout.
-   ``ir_passes``
-      Print the output of each Rogue IR pass to stdout.
-   ``ir_details``
-      Includes additional details when printing Rogue IR.
-   ``vld_skip``
-      Skips the compiler validation step.
-   ``vld_nonfatal``
-      Prints all the validation errors instead of stopping after the first.
-
-.. envvar:: ROGUE_COLOR
-
-   if set to ``auto`` Rogue IR will be colorized if stdout is not a pipe.
-   Color is forced off if set to ``off``/``0`` or on if set to ``on``/``1``.
-   Defaults to ``auto``.
-
 .. envvar:: PCO_DEBUG
 
    A comma-separated list of named flags for the PCO compiler,
@@ -2225,11 +2452,17 @@ PowerVR driver environment variables
    ``ra_skip_opt``
       Skip attempting to allocate temps with the optimal amount during RA.
 
+   ``no_dma_cache``
+      Disable DMA cache.
+
+   ``preamble``
+      Enable preamble shader.
+
 .. envvar:: PCO_SKIP_PASSES
 
    A comma-separated list of passes to skip.
 
-.. envvar:: PCO_PRINT
+.. envvar:: PCO_DEBUG_PRINT
 
    A comma-separated list of named flags for the PCO compiler,
    which control debug printing options:
@@ -2260,6 +2493,29 @@ PowerVR driver environment variables
 .. envvar:: PCO_COLOR
 
    if set to ``auto`` PCO IR will be colorized if stdout is not a pipe.
+   Color is forced off if set to ``off``/``0`` or on if set to ``on``/``1``.
+   Defaults to ``auto``.
+
+.. envvar:: PDSC_DEBUG
+
+   A comma-separated list of named flags for the PDS compiler,
+   which control various compilation options:
+
+   ``val_skip``
+      Skip IR validation.
+
+   ``print``
+      Print the PDS IR.
+
+   ``raw_regs``
+      Print raw regs, not names.
+
+   ``print_binary``
+      Print the PDS binary.
+
+.. envvar:: PDSC_COLOR
+
+   if set to ``auto`` PDSC IR will be colorized if stdout is not a pipe.
    Color is forced off if set to ``off``/``0`` or on if set to ``on``/``1``.
    Defaults to ``auto``.
 
@@ -2374,6 +2630,19 @@ IR3 shader debug environment variables
       Don't use alias.tex
    ``noaliasrt``
       Don't use alias.rt
+
+Earthqaic driver environment variables
+--------------------------------------
+
+.. envvar:: EARTHQAIC_DEBUG
+
+   Debug flags for the Earthqaic driver.
+
+.. envvar:: EARTHQAIC_PATH
+
+   Earthqaic contains build artifacts that are required at runtime. These
+   artifacts are stored in the build directoy: build/src/gallium/drivers/earthqaic.
+   This environment variable overrides the baked-in build directory.
 
 ----
 

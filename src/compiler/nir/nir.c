@@ -251,15 +251,14 @@ nir_shader_add_variable(nir_shader *shader, nir_variable *var)
    case nir_var_system_value:
    case nir_var_mem_push_const:
    case nir_var_mem_constant:
-   case nir_var_shader_call_data:
+   case nir_var_shader_call_data_in:
+   case nir_var_shader_call_data_out:
    case nir_var_ray_hit_attrib:
    case nir_var_mem_task_payload:
    case nir_var_mem_node_payload:
    case nir_var_mem_node_payload_in:
    case nir_var_mem_global:
-   case nir_var_mem_pixel_local_in:
-   case nir_var_mem_pixel_local_out:
-   case nir_var_mem_pixel_local_inout:
+   case nir_var_mem_pixel_local:
    case nir_var_resource_heap:
    case nir_var_sampler_heap:
       break;
@@ -571,23 +570,14 @@ nir_find_sampler_variable_with_tex_index(nir_shader *shader,
    return NULL;
 }
 
-/* Annoyingly, qsort_r is not in the C standard library and, in particular, we
- * can't count on it on MSV and Android.  So we stuff the CMP function into
- * each array element.  It's a bit messy and burns more memory but the list of
- * variables should hever be all that long.
- */
-struct var_cmp {
-   nir_variable *var;
-   int (*cmp)(const nir_variable *, const nir_variable *);
-};
-
 static int
 var_sort_cmp(const void *_a, const void *_b, void *_cmp)
 {
-   const struct var_cmp *a = _a;
-   const struct var_cmp *b = _b;
-   assert(a->cmp == b->cmp);
-   return a->cmp(a->var, b->var);
+   const nir_variable *const *a = _a;
+   const nir_variable *const *b = _b;
+   int (*cmp)(const nir_variable *, const nir_variable *) = _cmp;
+
+   return cmp(*a, *b);
 }
 
 void
@@ -600,21 +590,18 @@ nir_sort_variables_with_modes(nir_shader *shader,
    nir_foreach_variable_with_modes(var, shader, modes) {
       ++num_vars;
    }
-   struct var_cmp *vars = ralloc_array(shader, struct var_cmp, num_vars);
+   nir_variable **vars = ralloc_array(shader, nir_variable *, num_vars);
    unsigned i = 0;
    nir_foreach_variable_with_modes_safe(var, shader, modes) {
       exec_node_remove(&var->node);
-      vars[i++] = (struct var_cmp){
-         .var = var,
-         .cmp = cmp,
-      };
+      vars[i++] = var;
    }
    assert(i == num_vars);
 
    util_qsort_r(vars, num_vars, sizeof(*vars), var_sort_cmp, cmp);
 
    for (i = 0; i < num_vars; i++)
-      exec_list_push_tail(&shader->variables, &vars[i].var->node);
+      exec_list_push_tail(&shader->variables, &vars[i]->node);
 
    ralloc_free(vars);
 }
@@ -941,12 +928,17 @@ nir_cmat_call_op_params(nir_cmat_call_op op, nir_function *callee)
       return 3;
    case nir_cmat_call_op_reduce_2x2:
       return 5;
+   case nir_cmat_call_op_tensor_load:
+      return 5;
+   case nir_cmat_call_op_tensor_store:
+      return 4;
    }
    UNREACHABLE("Invalid cmat call op");
 }
 
 nir_cmat_call_instr *
-nir_cmat_call_instr_create(nir_shader *shader, nir_cmat_call_op op, nir_function *callee)
+nir_cmat_call_instr_create(nir_shader *shader, nir_cmat_call_op op, nir_function *callee,
+			   nir_function *decode_vec_fn)
 {
    const unsigned num_params = nir_cmat_call_op_params(op, callee);
    nir_cmat_call_instr *instr =
@@ -954,6 +946,7 @@ nir_cmat_call_instr_create(nir_shader *shader, nir_cmat_call_op op, nir_function
                        sizeof(nir_cmat_call_instr) + sizeof(nir_src) * num_params);
 
    instr->callee = callee;
+   instr->decode_vec_fn = decode_vec_fn;
    instr->op = op;
    instr->num_params = num_params;
    for (unsigned i = 0; i < num_params; i++)
@@ -1631,18 +1624,24 @@ nir_src_is_always_uniform(nir_src src)
    if (nir_src_is_intrinsic(src)) {
       nir_intrinsic_instr *intr = nir_src_as_intrinsic(src);
       /* As are uniform variables */
-      if (intr->intrinsic == nir_intrinsic_load_uniform &&
+      if ((intr->intrinsic == nir_intrinsic_load_uniform ||
+           intr->intrinsic == nir_intrinsic_load_push_constant) &&
           nir_src_is_always_uniform(intr->src[0]))
          return true;
-      /* From the Vulkan specification 15.6.1. Push Constant Interface:
-       * "Any member of a push constant block that is declared as an array must
-       * only be accessed with dynamically uniform indices."
-       */
-      if (intr->intrinsic == nir_intrinsic_load_push_constant)
-         return true;
+
       if (intr->intrinsic == nir_intrinsic_load_deref &&
-          nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_mem_push_const))
+          nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_mem_push_const)) {
+         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         while (deref->deref_type != nir_deref_type_var) {
+            if (nir_deref_instr_is_arr(deref) &&
+                !nir_src_is_always_uniform(deref->arr.index))
+               return false;
+            deref = nir_deref_instr_parent(deref);
+            if (!deref)
+               return false;
+         }
          return true;
+      }
    }
 
    /* Operating together uniform expressions produces a uniform result */
@@ -1663,7 +1662,7 @@ nir_src_is_always_uniform(nir_src src)
 }
 
 nir_block *
-nir_src_get_block(nir_src *src)
+nir_src_get_block(const nir_src *src)
 {
    if (nir_src_is_if(src))
       return nir_cf_node_cf_tree_prev(&nir_src_use_if(src)->cf_node);
@@ -1973,8 +1972,9 @@ nir_block_cf_tree_next(nir_block *block)
    if (cf_next)
       return nir_cf_node_cf_tree_first(cf_next);
 
+   /* parent might be NULL if this is an extracted cf node. */
    nir_cf_node *parent = block->cf_node.parent;
-   if (parent->type == nir_cf_node_function)
+   if (!parent || parent->type == nir_cf_node_function)
       return NULL;
 
    /* Is this the last block of a cf_node? Return the following block */
@@ -2604,6 +2604,20 @@ nir_intrinsic_from_system_value(gl_system_value val)
       return nir_intrinsic_load_color0_amd;
    case SYSTEM_VALUE_COLOR1_AMD:
       return nir_intrinsic_load_color1_amd;
+   case SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL:
+      return nir_intrinsic_load_barycentric_pixel;
+   case SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID:
+      return nir_intrinsic_load_barycentric_centroid;
+   case SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE:
+      return nir_intrinsic_load_barycentric_sample;
+   case SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL:
+      return nir_intrinsic_load_barycentric_pixel;
+   case SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID:
+      return nir_intrinsic_load_barycentric_centroid;
+   case SYSTEM_VALUE_BARYCENTRIC_PERSP_SAMPLE:
+      return nir_intrinsic_load_barycentric_sample;
+   case SYSTEM_VALUE_BARYCENTRIC_PULL_MODEL:
+      return nir_intrinsic_load_barycentric_model;
    default:
       return nir_num_intrinsics;
    }
@@ -2656,6 +2670,7 @@ nir_system_value_from_intrinsic(nir_intrinsic_op intrin)
    case nir_intrinsic_load_sample_pos:
       return SYSTEM_VALUE_SAMPLE_POS;
    case nir_intrinsic_load_sample_pos_or_center:
+   case nir_intrinsic_load_sample_pos_intel:
       return SYSTEM_VALUE_SAMPLE_POS_OR_CENTER;
    case nir_intrinsic_load_sample_mask_in:
       return SYSTEM_VALUE_SAMPLE_MASK_IN;
@@ -2818,12 +2833,27 @@ nir_system_value_from_instr(nir_instr *instr)
       if (intr->intrinsic == nir_intrinsic_load_deref) {
          nir_variable *var = nir_intrinsic_get_var(intr, 0);
 
-         if (var->data.mode == nir_var_system_value)
+         if (var && var->data.mode == nir_var_system_value)
             return var->data.location;
       }
    }
 
    return SYSTEM_VALUE_MAX;
+}
+
+bool
+nir_def_is_invocation_id(const nir_shader *shader, nir_def *def)
+{
+   if (def->num_components != 1)
+      return false;
+
+   nir_scalar scalar = nir_scalar_resolved(def, 0);
+   if (shader->info.stage == MESA_SHADER_TESS_CTRL &&
+       shader->info.tess.tcs_vertices_out == 1 && nir_scalar_is_zero(scalar))
+      return true;
+
+   return nir_system_value_from_instr(nir_def_instr(scalar.def)) ==
+          SYSTEM_VALUE_INVOCATION_ID;
 }
 
 void
@@ -2871,6 +2901,9 @@ nir_rewrite_image_intrinsic(nir_intrinsic_instr *intrin, nir_def *src,
       }                                                         \
       break;
       CASE(load)
+      CASE(input_attachment_load)
+      CASE(depth_input_attachment_load)
+      CASE(stencil_input_attachment_load)
       CASE(sparse_load)
       CASE(store)
       CASE(atomic)
@@ -3205,6 +3238,7 @@ nir_get_nir_type_for_glsl_base_type(enum glsl_base_type base_type)
    case GLSL_TYPE_TEXTURE:
    case GLSL_TYPE_IMAGE:
    case GLSL_TYPE_ATOMIC_UINT:
+   case GLSL_TYPE_YUV_CSC_STANDARD_EXT:
    case GLSL_TYPE_STRUCT:
    case GLSL_TYPE_INTERFACE:
    case GLSL_TYPE_ARRAY:
@@ -3296,9 +3330,8 @@ nir_ssa_alu_instr_src_components(const nir_alu_instr *instr, unsigned src)
 
 #define CASE_ALL_SIZES(op) \
    case op:                \
-   case op##8:             \
-   case op##16:            \
-   case op##32:
+   case op##32:            \
+   case op##_pan:
 
 bool
 nir_alu_instr_is_comparison(const nir_alu_instr *instr)
@@ -3320,8 +3353,8 @@ nir_alu_instr_is_comparison(const nir_alu_instr *instr)
       CASE_ALL_SIZES(nir_op_uge)
       CASE_ALL_SIZES(nir_op_ieq)
       CASE_ALL_SIZES(nir_op_ine)
-      CASE_ALL_SIZES(nir_op_bitz)
-      CASE_ALL_SIZES(nir_op_bitnz)
+   case nir_op_bitz:
+   case nir_op_bitnz:
    case nir_op_inot:
       return true;
    default:
@@ -3464,6 +3497,7 @@ nir_tex_instr_need_sampler(const nir_tex_instr *instr)
    case nir_texop_image_min_lod_agx:
    case nir_texop_fragment_mask_fetch_amd:
    case nir_texop_fragment_fetch_amd:
+   case nir_texop_txs_lod0_intel:
    case nir_texop_resinfo_intel:
    case nir_texop_sparse_residency_txf_intel:
       return false;
@@ -3472,11 +3506,25 @@ nir_tex_instr_need_sampler(const nir_tex_instr *instr)
    }
 }
 
+bool
+nir_tex_instr_need_texture_2(const nir_tex_instr *instr)
+{
+   switch (instr->op) {
+   case nir_texop_sample_weighted_qcom:
+   case nir_texop_block_match_sad_qcom:
+   case nir_texop_block_match_ssd_qcom:
+      return true;
+   default:
+      return false;
+   }
+}
+
 unsigned
 nir_tex_instr_result_size(const nir_tex_instr *instr)
 {
    switch (instr->op) {
-   case nir_texop_txs: {
+   case nir_texop_txs:
+   case nir_texop_txs_lod0_intel: {
       unsigned ret;
       switch (instr->sampler_dim) {
       case GLSL_SAMPLER_DIM_1D:
@@ -3488,6 +3536,7 @@ nir_tex_instr_result_size(const nir_tex_instr *instr)
       case GLSL_SAMPLER_DIM_MS:
       case GLSL_SAMPLER_DIM_RECT:
       case GLSL_SAMPLER_DIM_EXTERNAL:
+      case GLSL_SAMPLER_DIM_EXTERNAL_2D_Y2Y:
       case GLSL_SAMPLER_DIM_SUBPASS:
       case GLSL_SAMPLER_DIM_SUBPASS_MS:
          ret = 2;
@@ -3518,7 +3567,8 @@ nir_tex_instr_result_size(const nir_tex_instr *instr)
       return 1;
 
    case nir_texop_descriptor_amd:
-      return instr->sampler_dim == GLSL_SAMPLER_DIM_BUF ? 4 : 8;
+      /* Variable number of components: 4 or 8. */
+      return 0;
 
    case nir_texop_sampler_descriptor_amd:
       return 4;
@@ -3527,6 +3577,9 @@ nir_tex_instr_result_size(const nir_tex_instr *instr)
    case nir_texop_tex_type_nv:
    case nir_texop_sample_pos_nv:
       return 4;
+
+   case nir_texop_dual_pan:
+      return (instr->is_shadow && instr->is_new_style_shadow) ? 2 : 8;
 
    case nir_texop_gradient_pan:
       return 2;
@@ -3568,6 +3621,7 @@ nir_tex_instr_is_query(const nir_tex_instr *instr)
    case nir_texop_hdr_dim_nv:
    case nir_texop_tex_type_nv:
    case nir_texop_sample_pos_nv:
+   case nir_texop_txs_lod0_intel:
    case nir_texop_resinfo_intel:
    case nir_texop_sparse_residency_intel:
    case nir_texop_sparse_residency_txf_intel:
@@ -3679,6 +3733,10 @@ nir_tex_instr_src_type(const nir_tex_instr *instr, unsigned src)
    case nir_tex_src_block_size:
    case nir_tex_src_texture_heap_offset:
    case nir_tex_src_sampler_heap_offset:
+   case nir_tex_src_texture_2_heap_offset:
+   case nir_tex_src_sampler_2_heap_offset:
+   case nir_tex_src_var_handle_pan:
+   case nir_tex_src_var_buf_offset_pan:
       return nir_type_uint;
 
    case nir_num_tex_src_types:
@@ -3691,50 +3749,43 @@ nir_tex_instr_src_type(const nir_tex_instr *instr, unsigned src)
 unsigned
 nir_tex_instr_src_size(const nir_tex_instr *instr, unsigned src)
 {
-   if (instr->src[src].src_type == nir_tex_src_coord )
+   switch (instr->src[src].src_type) {
+   case nir_tex_src_coord:
       return instr->coord_components;
-
-   /* The MCS value is expected to be a vec4 returned by a txf_ms_mcs_intel */
-   if (instr->src[src].src_type == nir_tex_src_ms_mcs_intel)
+   case nir_tex_src_ms_mcs_intel:
+      /* The MCS value is expected to be a vec4 returned by a
+       * txf_ms_mcs_intel
+       */
       return 4;
-
-   if (instr->src[src].src_type == nir_tex_src_box_size)
+   case nir_tex_src_box_size:
       return 2;
-
-   /* These are vec2s at the spirv level, but get lowered to 16_16 packed values
-    * in the backend, so they don't have a single known size
-    */
-   if (instr->src[src].src_type == nir_tex_src_ref_coord ||
-       instr->src[src].src_type == nir_tex_src_block_size) {
+   case nir_tex_src_ref_coord:
+   case nir_tex_src_block_size:
+      /* These are vec2s at the spirv level, but get lowered to 16_16 packed
+       * values in the backend, so they don't have a single known size
+       */
       return 0;
-   }
-
-   if (instr->src[src].src_type == nir_tex_src_ddx ||
-       instr->src[src].src_type == nir_tex_src_ddy) {
-
+   case nir_tex_src_ddx:
+   case nir_tex_src_ddy:
       if (instr->is_array && !instr->array_is_lowered_cube)
          return instr->coord_components - 1;
       else
          return instr->coord_components;
-   }
-
-   if (instr->src[src].src_type == nir_tex_src_offset) {
+   case nir_tex_src_offset:
       if (instr->is_array)
          return instr->coord_components - 1;
       else
          return instr->coord_components;
-   }
-
-   if (instr->src[src].src_type == nir_tex_src_backend1 ||
-       instr->src[src].src_type == nir_tex_src_backend2)
+   case nir_tex_src_backend1:
+   case nir_tex_src_backend2:
       return nir_src_num_components(instr->src[src].src);
-
-   /* For AMD, this can be a vec8/vec4 image/sampler descriptor. */
-   if (instr->src[src].src_type == nir_tex_src_texture_handle ||
-       instr->src[src].src_type == nir_tex_src_sampler_handle)
+   case nir_tex_src_texture_handle:
+   case nir_tex_src_sampler_handle:
+      /* For AMD, this can be a vec8/vec4 image/sampler descriptor. */
       return 0;
-
-   return 1;
+   default:
+      return 1;
+   }
 }
 
 /**
@@ -3760,6 +3811,81 @@ nir_instr_xfb_write_mask(nir_intrinsic_instr *instr)
    }
 
    return mask;
+}
+
+/**
+ * Returns 0 for varying slots that don't have a statically-known component
+ * count.
+ */
+unsigned
+nir_slot_num_components(gl_varying_slot slot, mesa_shader_stage stage) {
+   switch (slot) {
+   case VARYING_SLOT_POS:
+   case VARYING_SLOT_COL0:
+   case VARYING_SLOT_COL1:
+   case VARYING_SLOT_TEX0:
+   case VARYING_SLOT_TEX1:
+   case VARYING_SLOT_TEX2:
+   case VARYING_SLOT_TEX3:
+   case VARYING_SLOT_TEX4:
+   case VARYING_SLOT_TEX5:
+   case VARYING_SLOT_TEX6:
+   case VARYING_SLOT_TEX7:
+   case VARYING_SLOT_BFC0:
+   case VARYING_SLOT_BFC1:
+   case VARYING_SLOT_CLIP_VERTEX:
+   case VARYING_SLOT_CULL_DIST0:
+   case VARYING_SLOT_CULL_DIST1:
+   case VARYING_SLOT_CLIP_DIST0:
+   case VARYING_SLOT_CLIP_DIST1:
+      return 4;
+   case VARYING_SLOT_PSIZ:
+   case VARYING_SLOT_FOGC:
+   case VARYING_SLOT_EDGE:
+   case VARYING_SLOT_PRIMITIVE_ID:
+   case VARYING_SLOT_LAYER:
+   case VARYING_SLOT_VIEWPORT:
+   case VARYING_SLOT_VIEWPORT_MASK:
+   case VARYING_SLOT_FACE: /* or VARYING_SLOT_PRIMITIVE_SHADING_RATE */
+   case VARYING_SLOT_VIEW_INDEX:
+      return 1;
+   case VARYING_SLOT_TESS_LEVEL_OUTER:
+      if (stage == MESA_SHADER_MESH)
+         return 1; /* VARYING_SLOT_PRIMITIVE_COUNT */
+      assert(stage == MESA_SHADER_TESS_CTRL);
+      return 4;
+   case VARYING_SLOT_TESS_LEVEL_INNER:
+      if (stage == MESA_SHADER_MESH)
+         /* This is VARYING_SLOT_PRIMITIVE_INDICES, whose component count
+          * is different between NV_mesh_shader (where it is always 1) and
+          * EXT_mesh_shader (where it depends on the primitive topology). */
+         return 0;
+      assert(stage == MESA_SHADER_TESS_CTRL);
+      return 2;
+   case VARYING_SLOT_BOUNDING_BOX0:
+      if (stage == MESA_SHADER_TASK)
+         return 1; /* VARYING_SLOT_TASK_COUNT */
+      else if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL ||
+               stage == MESA_SHADER_GEOMETRY)
+         return 1; /* VARYING_SLOT_GS_HEADER_IR3 */
+      else if (stage == MESA_SHADER_FRAGMENT)
+         return 2; /* VARYING_SLOT_PARAM_GEN_AMD */
+      assert(stage == MESA_SHADER_TESS_CTRL);
+      return 4;
+   case VARYING_SLOT_BOUNDING_BOX1:
+      if (stage == MESA_SHADER_MESH)
+         return 1; /* VARYING_SLOT_CULL_PRIMITIVE */
+      else if (stage == MESA_SHADER_GEOMETRY)
+         return 1; /* VARYING_SLOT_GS_VERTEX_FLAGS_IR3 */
+      assert(stage == MESA_SHADER_TESS_CTRL);
+      return 4;
+   case VARYING_SLOT_PNTC:
+      return 2;
+   default:
+      /* All builtin varying slots should have been covered */
+      assert(slot >= VARYING_SLOT_VAR0);
+      return 0;
+   }
 }
 
 /**

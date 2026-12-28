@@ -1,5 +1,6 @@
 /*
  * Copyright © 2010 Intel Corporation
+ * Copyright © 2026 NXP
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -48,7 +49,7 @@
 #include "dri_screen.h"
 
 #ifdef HAVE_WAYLAND_PLATFORM
-#include "linux-dmabuf-unstable-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
 #if HAVE_BIND_WL_DISPLAY
 #include "wayland-drm-client-protocol.h"
 #include "wayland-drm.h"
@@ -203,14 +204,12 @@ dri2_get_image(struct dri_drawable *read, int x, int y, int w, int h, char *data
 /* HACK: technically we should have swrast_null, instead of these.
  */
 const __DRIswrastLoaderExtension swrast_pbuffer_loader_extension = {
-   .base = {__DRI_SWRAST_LOADER, 1},
    .getDrawableInfo = dri2_get_pbuffer_drawable_info,
    .putImage = dri2_put_image,
    .getImage = dri2_get_image,
 };
 
 const __DRIkopperLoaderExtension kopper_pbuffer_loader_extension = {
-   .base = {__DRI_KOPPER_LOADER, 1},
    .GetDrawableInfo = dri2_kopper_get_pbuffer_drawable_info,
    .SetSurfaceCreateInfo = NULL,
 };
@@ -242,7 +241,7 @@ dri2_get_dri_config(struct dri2_egl_config *conf, EGLint surface_type,
 }
 
 static EGLBoolean
-dri2_match_config(const _EGLConfig *conf, const _EGLConfig *criteria)
+dri2_match_config(const struct _egl_config *conf, const struct _egl_config *criteria)
 {
 #ifdef HAVE_X11_PLATFORM
    if (conf->Display->Platform == _EGL_PLATFORM_X11 &&
@@ -287,16 +286,16 @@ dri2_image_format_for_pbuffer_config(struct dri2_egl_display *dri2_dpy,
 }
 
 struct dri2_egl_config *
-dri2_add_config(_EGLDisplay *disp, const struct dri_config *dri_config,
+dri2_add_config(struct _egl_display *disp, const struct dri_config *dri_config,
                 EGLint surface_type, const EGLint *attr_list)
 {
    struct dri2_egl_config *conf;
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   _EGLConfig base;
+   struct _egl_config base;
    unsigned int attrib, value, double_buffer;
    bool srgb = false;
    EGLint key, bind_to_texture_rgb, bind_to_texture_rgba;
-   _EGLConfig *matching_config;
+   struct _egl_config *matching_config;
    EGLint num_configs = 0;
    EGLint config_id;
 
@@ -421,6 +420,21 @@ dri2_add_config(_EGLDisplay *disp, const struct dri_config *dri_config,
    base.RenderableType = disp->ClientAPIs;
    base.Conformant = disp->ClientAPIs;
 
+   /* Configs where any color channel exceeds 8 bits (e.g. RGBA16161616,
+    * RGB101010A2) are not usable with a GLES1 context in practice:
+    * glCopyTexImage2D(internalFormat=GL_RGBA) raises GL_INVALID_VALUE
+    * because Mesa has no defined copy path from a >8bpc framebuffer
+    * into a GLES1 texture format.
+    * Strip EGL_OPENGL_ES_BIT from such configs so eglGetConfigs /
+    * eglChooseConfig does not return them for a GLES1 context.
+    */
+
+   if (base.RedSize > 8 || base.GreenSize > 8 ||
+       base.BlueSize > 8 || base.AlphaSize > 8) {
+      base.RenderableType &= ~EGL_OPENGL_ES_BIT;
+      base.Conformant     &= ~EGL_OPENGL_ES_BIT;
+   }
+
    base.MinSwapInterval = dri2_dpy->min_swap_interval;
    base.MaxSwapInterval = dri2_dpy->max_swap_interval;
 
@@ -477,7 +491,7 @@ dri2_pbuffer_visual_index(enum pipe_format format)
 }
 
 void
-dri2_add_pbuffer_configs_for_visuals(_EGLDisplay *disp)
+dri2_add_pbuffer_configs_for_visuals(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    unsigned int format_count[ARRAY_SIZE(dri2_pbuffer_visuals)] = {0};
@@ -521,8 +535,8 @@ dri2_add_pbuffer_configs_for_visuals(_EGLDisplay *disp)
 GLboolean
 dri2_validate_egl_image(void *image, void *data)
 {
-   _EGLDisplay *disp = _eglLockDisplay(data);
-   _EGLImage *img = _eglLookupImage(image, disp);
+   struct _egl_display *disp = _eglLockDisplay(data);
+   struct _egl_image *img = _eglLookupImage(image, disp);
    _eglUnlockDisplay(disp);
 
    if (img == NULL) {
@@ -546,14 +560,12 @@ dri2_lookup_egl_image_validated(void *image, void *data)
 }
 
 const __DRIimageLookupExtension image_lookup_extension = {
-   .base = {__DRI_IMAGE_LOOKUP, 2},
-
    .validateEGLImage = dri2_validate_egl_image,
    .lookupEGLImageValidated = dri2_lookup_egl_image_validated,
 };
 
 void
-dri2_detect_swrast_kopper(_EGLDisplay *disp)
+dri2_detect_swrast_kopper(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
 
@@ -566,14 +578,14 @@ dri2_detect_swrast_kopper(_EGLDisplay *disp)
 }
 
 static const char *
-dri2_query_driver_name(_EGLDisplay *disp)
+dri2_query_driver_name(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    return dri2_dpy->driver_name;
 }
 
 static char *
-dri2_query_driver_config(_EGLDisplay *disp)
+dri2_query_driver_config(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    char *ret;
@@ -595,13 +607,34 @@ dri2_query_device_info(const void* driver_device_identifier,
    if (device_info->vendor_name)
       return true;
 
-   return dri_get_drm_device_info(
-      drm_device_name, device_info->device_uuid, device_info->driver_uuid,
-      &device_info->vendor_name, &device_info->renderer_name, &device_info->driver_name);
+
+   enum pipe_device_type device_type;
+   if (!dri_get_drm_device_info(drm_device_name, device_info->device_uuid, device_info->driver_uuid,
+                                &device_info->vendor_name, &device_info->renderer_name,
+                                &device_info->driver_name, &device_type)) {
+      return false;
+   }
+
+   switch (device_type) {
+   case PIPE_DEVICE_TYPE_UNKNOWN:
+      device_info->device_type = EGL_DEVICE_TYPE_OTHER_EXT;
+      break;
+   case PIPE_DEVICE_TYPE_INTEGRATED_GPU:
+      device_info->device_type = EGL_DEVICE_TYPE_INTEGRATED_GPU_EXT;
+      break;
+   case PIPE_DEVICE_TYPE_DISCRETE_GPU:
+      device_info->device_type = EGL_DEVICE_TYPE_DISCRETE_GPU_EXT;
+      break;
+   case PIPE_DEVICE_TYPE_CPU:
+      device_info->device_type = EGL_DEVICE_TYPE_CPU_EXT;
+      break;
+   }
+
+   return true;
 }
 
 void
-dri2_setup_screen(_EGLDisplay *disp)
+dri2_setup_screen(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    struct dri_screen *screen = dri2_dpy->dri_screen_render_gpu;
@@ -725,7 +758,7 @@ dri2_setup_screen(_EGLDisplay *disp)
 }
 
 void
-dri2_setup_swap_interval(_EGLDisplay *disp, int max_swap_interval)
+dri2_setup_swap_interval(struct _egl_display *disp, int max_swap_interval)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    GLint vblank_mode = DRI_CONF_VBLANK_DEF_INTERVAL_1;
@@ -762,7 +795,7 @@ dri2_setup_swap_interval(_EGLDisplay *disp, int max_swap_interval)
  * the driver_configs. DRM inherits that information from its display - GBM.
  */
 EGLBoolean
-dri2_create_screen(_EGLDisplay *disp)
+dri2_create_screen(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    char *driver_name_display_gpu;
@@ -775,7 +808,7 @@ dri2_create_screen(_EGLDisplay *disp)
    else if (dri2_dpy->swrast)
       type = DRI_SCREEN_KMS_SWRAST;
 
-   if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu) {
+   if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu && dri2_dpy->fd_display_gpu != -1) {
       driver_name_display_gpu =
          loader_get_driver_for_fd(dri2_dpy->fd_display_gpu);
       if (driver_name_display_gpu) {
@@ -784,8 +817,10 @@ dri2_create_screen(_EGLDisplay *disp)
           */
          if (strcmp(dri2_dpy->driver_name, driver_name_display_gpu) == 0) {
             dri2_dpy->dri_screen_display_gpu = driCreateNewScreen3(
-               0, dri2_dpy->fd_display_gpu, dri2_dpy->loader_extensions,
+               0, dri2_dpy->fd_display_gpu, dri2_dpy->loader_funcs,
                type, &dri2_dpy->driver_configs, false, dri2_dpy->multibuffers_available, disp);
+            driDestroyConfigs(dri2_dpy->driver_configs);
+            dri2_dpy->driver_configs = NULL;
          }
          free(driver_name_display_gpu);
       }
@@ -793,7 +828,7 @@ dri2_create_screen(_EGLDisplay *disp)
 
    int screen_fd = dri2_dpy->swrast_not_kms ? -1 : dri2_dpy->fd_render_gpu;
    dri2_dpy->dri_screen_render_gpu = driCreateNewScreen3(
-      0, screen_fd, dri2_dpy->loader_extensions, type,
+      0, screen_fd, dri2_dpy->loader_funcs, type,
       &dri2_dpy->driver_configs, false, dri2_dpy->multibuffers_available, disp);
 
    if (dri2_dpy->dri_screen_render_gpu == NULL) {
@@ -809,11 +844,27 @@ dri2_create_screen(_EGLDisplay *disp)
 }
 
 EGLBoolean
-dri2_setup_device(_EGLDisplay *disp, EGLBoolean software)
+dri2_setup_device(struct _egl_display *disp, EGLBoolean software)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   _EGLDevice *dev;
+   struct _egl_device *dev;
    int render_fd;
+
+#ifdef HAVE_LIBDRM
+   /* The optional DRM shim exposes KGSL as an EGL render device. Zink, too,
+    * is on the GPU when the compositor named a render node: the software
+    * device would tell compositors it draws on the CPU, and KWin 6.8 then
+    * turns its animations off. Keep the software-device fallback for when
+    * no device matches. */
+   if ((disp->Options.Kgsl || disp->Options.Zink) && !software &&
+       dri2_dpy->fd_render_gpu >= 0) {
+      dev = _eglFindDevice(dri2_dpy->fd_render_gpu, false);
+      if (dev) {
+         disp->Device = dev;
+         return EGL_TRUE;
+      }
+   }
+#endif
 
    if (disp->Options.Kgsl || disp->Options.Zink)
       software = true;
@@ -853,7 +904,7 @@ dri2_setup_device(_EGLDisplay *disp, EGLBoolean software)
  * called many times (without a eglTerminate in between).
  */
 static EGLBoolean
-dri2_initialize(_EGLDisplay *disp)
+dri2_initialize(struct _egl_display *disp)
 {
    EGLBoolean ret = EGL_FALSE;
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
@@ -919,8 +970,6 @@ dri2_initialize(_EGLDisplay *disp)
    dri2_dpy = dri2_egl_display(disp);
    p_atomic_inc(&dri2_dpy->ref_count);
 
-   mtx_init(&dri2_dpy->lock, mtx_plain);
-
    return EGL_TRUE;
 }
 
@@ -928,7 +977,7 @@ dri2_initialize(_EGLDisplay *disp)
  * Decrement display reference count, and free up display if necessary.
  */
 static void
-dri2_display_release(_EGLDisplay *disp)
+dri2_display_release(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy;
 
@@ -947,7 +996,7 @@ dri2_display_release(_EGLDisplay *disp)
 }
 
 void
-dri2_display_destroy(_EGLDisplay *disp)
+dri2_display_destroy(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
 
@@ -1002,17 +1051,15 @@ dri2_display_destroy(_EGLDisplay *disp)
     * the ones from the gbm device. As such the gbm itself is responsible
     * for the cleanup.
     */
-   if (disp->Platform != _EGL_PLATFORM_DRM && dri2_dpy->driver_configs) {
-      for (unsigned i = 0; dri2_dpy->driver_configs[i]; i++)
-         free((struct dri_config *)dri2_dpy->driver_configs[i]);
-      free(dri2_dpy->driver_configs);
-   }
+   if (disp->Platform != _EGL_PLATFORM_DRM)
+      driDestroyConfigs(dri2_dpy->driver_configs);
+   mtx_destroy(&dri2_dpy->lock);
    free(dri2_dpy);
-   disp->DriverData = NULL;
+   disp->DriverDisplay = NULL;
 }
 
 struct dri2_egl_display *
-dri2_display_create(_EGLDisplay *disp)
+dri2_display_create(struct _egl_display *disp)
 {
    struct dri2_egl_display *dri2_dpy = calloc(1, sizeof *dri2_dpy);
    if (!dri2_dpy) {
@@ -1020,10 +1067,12 @@ dri2_display_create(_EGLDisplay *disp)
       return NULL;
    }
 
+   mtx_init(&dri2_dpy->lock, mtx_plain);
+
    dri2_dpy->fd_render_gpu = -1;
    dri2_dpy->fd_display_gpu = -1;
    dri2_dpy->multibuffers_available = true;
-   disp->DriverData = (void *)dri2_dpy;
+   disp->DriverDisplay = (void *)dri2_dpy;
 
    return dri2_dpy;
 }
@@ -1035,7 +1084,7 @@ dri2_display_create(_EGLDisplay *disp)
  * called many times (without a eglInitialize in between).
  */
 static EGLBoolean
-dri2_terminate(_EGLDisplay *disp)
+dri2_terminate(struct _egl_display *disp)
 {
    /* Release all non-current Context/Surfaces. */
    _eglReleaseDisplayResources(disp);
@@ -1183,9 +1232,9 @@ dri2_fill_context_attribs(struct dri2_egl_context *dri2_ctx,
 /**
  * Called via eglCreateContext(), drv->CreateContext().
  */
-static _EGLContext *
-dri2_create_context(_EGLDisplay *disp, _EGLConfig *conf,
-                    _EGLContext *share_list, const EGLint *attrib_list)
+static struct _egl_context *
+dri2_create_context(struct _egl_display *disp, struct _egl_config *conf,
+                    struct _egl_context *share_list, const EGLint *attrib_list)
 {
    struct dri2_egl_context *dri2_ctx;
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
@@ -1284,6 +1333,21 @@ dri2_create_context(_EGLDisplay *disp, _EGLConfig *conf,
    if (!dri2_ctx->dri_context)
       goto cleanup;
 
+   if (disp->Platform == _EGL_PLATFORM_WAYLAND) {
+      const char *renderer = NULL;
+      const bool is_kgsl_fd740 =
+         dri2_dpy->driver_name && strcmp(dri2_dpy->driver_name, "kgsl") == 0 &&
+         dri_query_renderer_string(dri2_dpy->dri_screen_render_gpu,
+                                   __DRI2_RENDERER_DEVICE_ID, &renderer) == 0 &&
+         renderer && strcmp(renderer, "FD740") == 0;
+
+      /* Wait for FD740 rendering before handing its dma-buf to an
+       * implicit-sync Wayland compositor.
+       */
+      dri_disable_present_wait_fence(dri2_ctx->dri_context,
+         debug_get_bool_option("MESA_DRI3_DISABLE_PRESENT_WAIT_FENCE", !is_kgsl_fd740));
+   }
+
    mtx_unlock(&dri2_dpy->lock);
 
    return &dri2_ctx->base;
@@ -1298,7 +1362,7 @@ cleanup:
  * Called via eglDestroyContext(), drv->DestroyContext().
  */
 static EGLBoolean
-dri2_destroy_context(_EGLDisplay *disp, _EGLContext *ctx)
+dri2_destroy_context(struct _egl_display *disp, struct _egl_context *ctx)
 {
    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
 
@@ -1311,8 +1375,8 @@ dri2_destroy_context(_EGLDisplay *disp, _EGLContext *ctx)
 }
 
 EGLBoolean
-dri2_init_surface(_EGLSurface *surf, _EGLDisplay *disp, EGLint type,
-                  _EGLConfig *conf, const EGLint *attrib_list,
+dri2_init_surface(struct _egl_surface *surf, struct _egl_display *disp, EGLint type,
+                  struct _egl_config *conf, const EGLint *attrib_list,
                   EGLBoolean enable_out_fence, void *native_surface)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
@@ -1327,7 +1391,7 @@ dri2_init_surface(_EGLSurface *surf, _EGLDisplay *disp, EGLint type,
 }
 
 static void
-dri2_surface_set_out_fence_fd(_EGLSurface *surf, int fence_fd)
+dri2_surface_set_out_fence_fd(struct _egl_surface *surf, int fence_fd)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
 
@@ -1338,7 +1402,7 @@ dri2_surface_set_out_fence_fd(_EGLSurface *surf, int fence_fd)
 }
 
 void
-dri2_fini_surface(_EGLSurface *surf)
+dri2_fini_surface(struct _egl_surface *surf)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
 
@@ -1347,7 +1411,7 @@ dri2_fini_surface(_EGLSurface *surf)
 }
 
 static EGLBoolean
-dri2_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+dri2_destroy_surface(struct _egl_display *disp, struct _egl_surface *surf)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    EGLBoolean ret = EGL_TRUE;
@@ -1359,8 +1423,8 @@ dri2_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
 }
 
 static void
-dri2_surf_update_fence_fd(_EGLContext *ctx, _EGLDisplay *disp,
-                          _EGLSurface *surf)
+dri2_surf_update_fence_fd(struct _egl_context *ctx, struct _egl_display *disp,
+                          struct _egl_surface *surf)
 {
    struct dri_context *dri_ctx = dri2_egl_context(ctx)->dri_context;
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
@@ -1397,16 +1461,16 @@ dri2_create_drawable(struct dri2_egl_display *dri2_dpy,
  * Called via eglMakeCurrent(), drv->MakeCurrent().
  */
 static EGLBoolean
-dri2_make_current(_EGLDisplay *disp, _EGLSurface *dsurf, _EGLSurface *rsurf,
-                  _EGLContext *ctx)
+dri2_make_current(struct _egl_display *disp, struct _egl_surface *dsurf, struct _egl_surface *rsurf,
+                  struct _egl_context *ctx)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
-   _EGLDisplay *old_disp = NULL;
+   struct _egl_display *old_disp = NULL;
    struct dri2_egl_display *old_dri2_dpy = NULL;
-   _EGLContext *old_ctx;
-   _EGLSurface *old_dsurf, *old_rsurf;
-   _EGLSurface *tmp_dsurf, *tmp_rsurf;
+   struct _egl_context *old_ctx;
+   struct _egl_surface *old_dsurf, *old_rsurf;
+   struct _egl_surface *tmp_dsurf, *tmp_rsurf;
    struct dri_drawable *ddraw, *rdraw;
    struct dri_context *cctx;
    EGLint egl_error = EGL_SUCCESS;
@@ -1442,13 +1506,13 @@ dri2_make_current(_EGLDisplay *disp, _EGLSurface *dsurf, _EGLSurface *rsurf,
          dri2_surf_update_fence_fd(old_ctx, old_disp, old_dsurf);
    }
 
-   ddraw = (dsurf) ? dri2_dpy->vtbl->get_dri_drawable(dsurf) : NULL;
-   rdraw = (rsurf) ? dri2_dpy->vtbl->get_dri_drawable(rsurf) : NULL;
+   ddraw = (dsurf) ? dri2_surface_get_dri_drawable(dsurf) : NULL;
+   rdraw = (rsurf) ? dri2_surface_get_dri_drawable(rsurf) : NULL;
    cctx = (dri2_ctx) ? dri2_ctx->dri_context : NULL;
 
    if (cctx) {
       if (!driBindContext(cctx, ddraw, rdraw)) {
-         _EGLContext *tmp_ctx;
+         struct _egl_context *tmp_ctx;
 
          /* driBindContext failed. We cannot tell for sure why, but
           * setting the error to EGL_BAD_MATCH is surely better than leaving it
@@ -1471,9 +1535,9 @@ dri2_make_current(_EGLDisplay *disp, _EGLSurface *dsurf, _EGLSurface *rsurf,
          _eglPutContext(old_ctx);
 
          ddraw =
-            (old_dsurf) ? dri2_dpy->vtbl->get_dri_drawable(old_dsurf) : NULL;
+            (old_dsurf) ? dri2_surface_get_dri_drawable(old_dsurf) : NULL;
          rdraw =
-            (old_rsurf) ? dri2_dpy->vtbl->get_dri_drawable(old_rsurf) : NULL;
+            (old_rsurf) ? dri2_surface_get_dri_drawable(old_rsurf) : NULL;
          cctx = (old_ctx) ? dri2_egl_context(old_ctx)->dri_context : NULL;
 
          /* undo the previous driUnbindContext */
@@ -1537,30 +1601,30 @@ dri2_make_current(_EGLDisplay *disp, _EGLSurface *dsurf, _EGLSurface *rsurf,
 }
 
 struct dri_drawable *
-dri2_surface_get_dri_drawable(_EGLSurface *surf)
+dri2_surface_get_dri_drawable(struct _egl_surface *surf)
 {
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
 
    return dri2_surf->dri_drawable;
 }
 
-static _EGLSurface *
-dri2_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+static struct _egl_surface *
+dri2_create_window_surface(struct _egl_display *disp, struct _egl_config *conf,
                            void *native_window, const EGLint *attrib_list)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
-   _EGLSurface *ret = dri2_dpy->vtbl->create_window_surface(
+   struct _egl_surface *ret = dri2_dpy->vtbl->create_window_surface(
       disp, conf, native_window, attrib_list);
    mtx_unlock(&dri2_dpy->lock);
    return ret;
 }
 
-static _EGLSurface *
-dri2_create_pixmap_surface(_EGLDisplay *disp, _EGLConfig *conf,
+static struct _egl_surface *
+dri2_create_pixmap_surface(struct _egl_display *disp, struct _egl_config *conf,
                            void *native_pixmap, const EGLint *attrib_list)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
-   _EGLSurface *ret = NULL;
+   struct _egl_surface *ret = NULL;
 
    if (dri2_dpy->vtbl->create_pixmap_surface)
       ret = dri2_dpy->vtbl->create_pixmap_surface(disp, conf, native_pixmap,
@@ -1571,12 +1635,12 @@ dri2_create_pixmap_surface(_EGLDisplay *disp, _EGLConfig *conf,
    return ret;
 }
 
-static _EGLSurface *
-dri2_create_pbuffer_surface(_EGLDisplay *disp, _EGLConfig *conf,
+static struct _egl_surface *
+dri2_create_pbuffer_surface(struct _egl_display *disp, struct _egl_config *conf,
                             const EGLint *attrib_list)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
-   _EGLSurface *ret = NULL;
+   struct _egl_surface *ret = NULL;
 
    if (dri2_dpy->vtbl->create_pbuffer_surface)
       ret = dri2_dpy->vtbl->create_pbuffer_surface(disp, conf, attrib_list);
@@ -1587,7 +1651,7 @@ dri2_create_pbuffer_surface(_EGLDisplay *disp, _EGLConfig *conf,
 }
 
 static EGLBoolean
-dri2_swap_interval(_EGLDisplay *disp, _EGLSurface *surf, EGLint interval)
+dri2_swap_interval(struct _egl_display *disp, struct _egl_surface *surf, EGLint interval)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    EGLBoolean ret = EGL_TRUE;
@@ -1606,11 +1670,11 @@ dri2_swap_interval(_EGLDisplay *disp, _EGLSurface *surf, EGLint interval)
  */
 void
 dri2_flush_drawable_for_swapbuffers_flags(
-   _EGLDisplay *disp, _EGLSurface *draw,
+   struct _egl_display *disp, struct _egl_surface *draw,
    enum __DRI2throttleReason throttle_reason)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   struct dri_drawable *dri_drawable = dri2_dpy->vtbl->get_dri_drawable(draw);
+   struct dri_drawable *dri_drawable = dri2_surface_get_dri_drawable(draw);
 
    /* flush not available for swrast */
    if (dri2_dpy->swrast_not_kms)
@@ -1621,7 +1685,7 @@ dri2_flush_drawable_for_swapbuffers_flags(
       *     "If surface is not bound to the calling thread’s current
       *      context, an EGL_BAD_SURFACE error is generated."
       */
-   _EGLContext *ctx = _eglGetCurrentContext();
+   struct _egl_context *ctx = _eglGetCurrentContext();
    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
 
    /* From the EGL 1.4 spec (page 52):
@@ -1635,49 +1699,24 @@ dri2_flush_drawable_for_swapbuffers_flags(
 }
 
 void
-dri2_flush_drawable_for_swapbuffers(_EGLDisplay *disp, _EGLSurface *draw)
+dri2_flush_drawable_for_swapbuffers(struct _egl_display *disp, struct _egl_surface *draw)
 {
    dri2_flush_drawable_for_swapbuffers_flags(disp, draw,
                                              __DRI2_THROTTLE_SWAPBUFFER);
 }
 
 static EGLBoolean
-dri2_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
-{
-   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   struct dri_drawable *dri_drawable = dri2_dpy->vtbl->get_dri_drawable(surf);
-   _EGLContext *ctx = _eglGetCurrentContext();
-   EGLBoolean ret;
-
-   if (ctx && surf)
-      dri2_surf_update_fence_fd(ctx, disp, surf);
-   ret = dri2_dpy->vtbl->swap_buffers(disp, surf);
-
-   /* SwapBuffers marks the end of the frame; reset the damage region for
-    * use again next time.
-    */
-   if (ret && disp->Extensions.KHR_partial_update)
-      dri_set_damage_region(dri_drawable, 0, NULL);
-
-   return ret;
-}
-
-static EGLBoolean
-dri2_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *surf,
+dri2_swap_buffers_with_damage(struct _egl_display *disp, struct _egl_surface *surf,
                               const EGLint *rects, EGLint n_rects)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   struct dri_drawable *dri_drawable = dri2_dpy->vtbl->get_dri_drawable(surf);
-   _EGLContext *ctx = _eglGetCurrentContext();
+   struct dri_drawable *dri_drawable = dri2_surface_get_dri_drawable(surf);
+   struct _egl_context *ctx = _eglGetCurrentContext();
    EGLBoolean ret;
 
    if (ctx && surf)
       dri2_surf_update_fence_fd(ctx, disp, surf);
-   if (dri2_dpy->vtbl->swap_buffers_with_damage)
-      ret =
-         dri2_dpy->vtbl->swap_buffers_with_damage(disp, surf, rects, n_rects);
-   else
-      ret = dri2_dpy->vtbl->swap_buffers(disp, surf);
+   ret = dri2_dpy->vtbl->swap_buffers(disp, surf, rects, n_rects);
 
    /* SwapBuffers marks the end of the frame; reset the damage region for
     * use again next time.
@@ -1689,11 +1728,17 @@ dri2_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *surf,
 }
 
 static EGLBoolean
-dri2_set_damage_region(_EGLDisplay *disp, _EGLSurface *surf, EGLint *rects,
+dri2_swap_buffers(struct _egl_display *disp, struct _egl_surface *surf)
+{
+   return dri2_swap_buffers_with_damage(disp, surf, NULL, 0);
+}
+
+static EGLBoolean
+dri2_set_damage_region(struct _egl_display *disp, struct _egl_surface *surf, EGLint *rects,
                        EGLint n_rects)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
-   struct dri_drawable *drawable = dri2_dpy->vtbl->get_dri_drawable(surf);
+   struct dri_drawable *drawable = dri2_surface_get_dri_drawable(surf);
 
    if (!disp->Extensions.KHR_partial_update) {
       mtx_unlock(&dri2_dpy->lock);
@@ -1706,7 +1751,7 @@ dri2_set_damage_region(_EGLDisplay *disp, _EGLSurface *surf, EGLint *rects,
 }
 
 static EGLBoolean
-dri2_copy_buffers(_EGLDisplay *disp, _EGLSurface *surf,
+dri2_copy_buffers(struct _egl_display *disp, struct _egl_surface *surf,
                   void *native_pixmap_target)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
@@ -1720,7 +1765,7 @@ dri2_copy_buffers(_EGLDisplay *disp, _EGLSurface *surf,
 }
 
 static EGLint
-dri2_query_buffer_age(_EGLDisplay *disp, _EGLSurface *surf)
+dri2_query_buffer_age(struct _egl_display *disp, struct _egl_surface *surf)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    if (!dri2_dpy->vtbl->query_buffer_age)
@@ -1729,11 +1774,11 @@ dri2_query_buffer_age(_EGLDisplay *disp, _EGLSurface *surf)
 }
 
 static EGLBoolean
-dri2_wait_client(_EGLDisplay *disp, _EGLContext *ctx)
+dri2_wait_client(struct _egl_display *disp, struct _egl_context *ctx)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   _EGLSurface *surf = ctx->DrawSurface;
-   struct dri_drawable *dri_drawable = dri2_dpy->vtbl->get_dri_drawable(surf);
+   struct _egl_surface *surf = ctx->DrawSurface;
+   struct dri_drawable *dri_drawable = dri2_surface_get_dri_drawable(surf);
 
    /* FIXME: If EGL allows frontbuffer rendering for window surfaces,
     * we need to copy fake to real here.*/
@@ -1755,13 +1800,13 @@ dri2_wait_native(EGLint engine)
 }
 
 static EGLBoolean
-dri2_bind_tex_image(_EGLDisplay *disp, _EGLSurface *surf, EGLint buffer)
+dri2_bind_tex_image(struct _egl_display *disp, struct _egl_surface *surf, EGLint buffer)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    struct dri2_egl_context *dri2_ctx;
-   _EGLContext *ctx;
+   struct _egl_context *ctx;
    GLint format, target;
-   struct dri_drawable *dri_drawable = dri2_dpy->vtbl->get_dri_drawable(surf);
+   struct dri_drawable *dri_drawable = dri2_surface_get_dri_drawable(surf);
 
    ctx = _eglGetCurrentContext();
    dri2_ctx = dri2_egl_context(ctx);
@@ -1800,7 +1845,7 @@ dri2_bind_tex_image(_EGLDisplay *disp, _EGLSurface *surf, EGLint buffer)
 }
 
 static EGLBoolean
-dri2_release_tex_image(_EGLDisplay *disp, _EGLSurface *surf, EGLint buffer)
+dri2_release_tex_image(struct _egl_display *disp, struct _egl_surface *surf, EGLint buffer)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
 
@@ -1814,19 +1859,19 @@ dri2_release_tex_image(_EGLDisplay *disp, _EGLSurface *surf, EGLint buffer)
    return EGL_TRUE;
 }
 
-static _EGLImage *
-dri2_create_image(_EGLDisplay *disp, _EGLContext *ctx, EGLenum target,
+static struct _egl_image *
+dri2_create_image(struct _egl_display *disp, struct _egl_context *ctx, EGLenum target,
                   EGLClientBuffer buffer, const EGLint *attr_list)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
-   _EGLImage *ret =
+   struct _egl_image *ret =
       dri2_dpy->vtbl->create_image(disp, ctx, target, buffer, attr_list);
    mtx_unlock(&dri2_dpy->lock);
    return ret;
 }
 
-_EGLImage *
-dri2_create_image_from_dri(_EGLDisplay *disp, struct dri_image *dri_image)
+struct _egl_image *
+dri2_create_image_from_dri(struct _egl_display *disp, struct dri_image *dri_image)
 {
    struct dri2_egl_image *dri2_img;
 
@@ -1871,8 +1916,8 @@ egl_error_from_dri_image_error(int dri_error)
    }
 }
 
-static _EGLImage *
-dri2_create_image_khr_renderbuffer(_EGLDisplay *disp, _EGLContext *ctx,
+static struct _egl_image *
+dri2_create_image_khr_renderbuffer(struct _egl_display *disp, struct _egl_context *ctx,
                                    EGLClientBuffer buffer,
                                    const EGLint *attr_list)
 {
@@ -1905,15 +1950,15 @@ dri2_create_image_khr_renderbuffer(_EGLDisplay *disp, _EGLContext *ctx,
 }
 
 #ifdef HAVE_BIND_WL_DISPLAY
-static _EGLImage *
-dri2_create_image_wayland_wl_buffer(_EGLDisplay *disp, _EGLContext *ctx,
+static struct _egl_image *
+dri2_create_image_wayland_wl_buffer(struct _egl_display *disp, struct _egl_context *ctx,
                                     EGLClientBuffer _buffer,
                                     const EGLint *attr_list)
 {
    struct wl_drm_buffer *buffer;
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    struct dri_image *dri_image;
-   _EGLImageAttribs attrs;
+   struct _egl_image_attribs attrs;
    int32_t plane;
 
    buffer = wayland_drm_buffer_get(dri2_dpy->wl_server_drm,
@@ -1939,7 +1984,7 @@ dri2_create_image_wayland_wl_buffer(_EGLDisplay *disp, _EGLContext *ctx,
 #endif
 
 static EGLBoolean
-dri2_get_sync_values_chromium(_EGLDisplay *disp, _EGLSurface *surf,
+dri2_get_sync_values_chromium(struct _egl_display *disp, struct _egl_surface *surf,
                               EGLuint64KHR *ust, EGLuint64KHR *msc,
                               EGLuint64KHR *sbc)
 {
@@ -1953,7 +1998,7 @@ dri2_get_sync_values_chromium(_EGLDisplay *disp, _EGLSurface *surf,
 }
 
 static EGLBoolean
-dri2_get_msc_rate_angle(_EGLDisplay *disp, _EGLSurface *surf, EGLint *numerator,
+dri2_get_msc_rate_angle(struct _egl_display *disp, struct _egl_surface *surf, EGLint *numerator,
                         EGLint *denominator)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
@@ -1975,15 +2020,15 @@ dri2_create_image_khr_texture_error(int dri_error)
       _eglError(egl_error, "dri2_create_image_khr_texture");
 }
 
-static _EGLImage *
-dri2_create_image_khr_texture(_EGLDisplay *disp, _EGLContext *ctx,
+static struct _egl_image *
+dri2_create_image_khr_texture(struct _egl_display *disp, struct _egl_context *ctx,
                               EGLenum target, EGLClientBuffer buffer,
                               const EGLint *attr_list)
 {
    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
    struct dri2_egl_image *dri2_img;
    GLuint texture = (GLuint)(uintptr_t)buffer;
-   _EGLImageAttribs attrs;
+   struct _egl_image_attribs attrs;
    GLuint depth;
    GLenum gl_target;
    unsigned error = __DRI_IMAGE_ERROR_SUCCESS;
@@ -2054,7 +2099,7 @@ dri2_create_image_khr_texture(_EGLDisplay *disp, _EGLContext *ctx,
 }
 
 static EGLBoolean
-dri2_query_surface(_EGLDisplay *disp, _EGLSurface *surf, EGLint attribute,
+dri2_query_surface(struct _egl_display *disp, struct _egl_surface *surf, EGLint attribute,
                    EGLint *value)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
@@ -2070,7 +2115,7 @@ dri2_query_surface(_EGLDisplay *disp, _EGLSurface *surf, EGLint attribute,
 }
 
 static struct wl_buffer *
-dri2_create_wayland_buffer_from_image(_EGLDisplay *disp, _EGLImage *img)
+dri2_create_wayland_buffer_from_image(struct _egl_display *disp, struct _egl_image *img)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    struct wl_buffer *ret = NULL;
@@ -2085,7 +2130,7 @@ dri2_create_wayland_buffer_from_image(_EGLDisplay *disp, _EGLImage *img)
 
 #ifdef HAVE_LIBDRM
 static EGLBoolean
-dri2_check_dma_buf_attribs(const _EGLImageAttribs *attrs)
+dri2_check_dma_buf_attribs(const struct _egl_image_attribs *attrs)
 {
    /**
     * The spec says:
@@ -2158,7 +2203,8 @@ dri2_check_dma_buf_attribs(const _EGLImageAttribs *attrs)
 static unsigned
 dri2_num_fourcc_format_planes(EGLint format)
 {
-   switch (format) {
+   /* The driver decides which formats it takes in big-endian form. */
+   switch (format & ~DRM_FORMAT_BIG_ENDIAN) {
    case DRM_FORMAT_R8:
    case DRM_FORMAT_RG88:
    case DRM_FORMAT_GR88:
@@ -2273,7 +2319,7 @@ dri2_num_fourcc_format_planes(EGLint format)
 
 /* Returns the total number of file descriptors. Zero indicates an error. */
 static unsigned
-dri2_check_dma_buf_format(const _EGLImageAttribs *attrs)
+dri2_check_dma_buf_format(const struct _egl_image_attribs *attrs)
 {
    unsigned plane_n = dri2_num_fourcc_format_planes(attrs->DMABufFourCC.Value);
    if (plane_n == 0) {
@@ -2335,7 +2381,7 @@ dri2_check_dma_buf_format(const _EGLImageAttribs *attrs)
 }
 
 static EGLBoolean
-dri2_query_dma_buf_formats(_EGLDisplay *disp, EGLint max, EGLint *formats,
+dri2_query_dma_buf_formats(struct _egl_display *disp, EGLint max, EGLint *formats,
                            EGLint *count)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
@@ -2373,7 +2419,7 @@ fail:
 }
 
 static EGLBoolean
-dri2_query_dma_buf_modifiers(_EGLDisplay *disp, EGLint format, EGLint max,
+dri2_query_dma_buf_modifiers(struct _egl_display *disp, EGLint format, EGLint max,
                              EGLuint64KHR *modifiers, EGLBoolean *external_only,
                              EGLint *count)
 {
@@ -2417,13 +2463,13 @@ dri2_query_dma_buf_modifiers(_EGLDisplay *disp, EGLint format, EGLint max,
  *
  * Therefore we must never close or otherwise modify the file descriptors.
  */
-_EGLImage *
-dri2_create_image_dma_buf(_EGLDisplay *disp, _EGLContext *ctx,
+struct _egl_image *
+dri2_create_image_dma_buf(struct _egl_display *disp, struct _egl_context *ctx,
                           EGLClientBuffer buffer, const EGLint *attr_list)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-   _EGLImage *res;
-   _EGLImageAttribs attrs;
+   struct _egl_image *res;
+   struct _egl_image_attribs attrs;
    struct dri_image *dri_image;
    unsigned num_fds;
    int fds[DMA_BUF_MAX_PLANES];
@@ -2502,7 +2548,7 @@ dri2_create_image_dma_buf(_EGLDisplay *disp, _EGLContext *ctx,
  * now, we just fail if we don't have a DRM fourcc for the format.
  */
 static bool
-dri2_can_export_dma_buf_image(_EGLDisplay *disp, _EGLImage *img)
+dri2_can_export_dma_buf_image(struct _egl_display *disp, struct _egl_image *img)
 {
    struct dri2_egl_image *dri2_img = dri2_egl_image(img);
    EGLint fourcc;
@@ -2516,7 +2562,7 @@ dri2_can_export_dma_buf_image(_EGLDisplay *disp, _EGLImage *img)
 }
 
 static EGLBoolean
-dri2_export_dma_buf_image_query_mesa(_EGLDisplay *disp, _EGLImage *img,
+dri2_export_dma_buf_image_query_mesa(struct _egl_display *disp, struct _egl_image *img,
                                      EGLint *fourcc, EGLint *nplanes,
                                      EGLuint64KHR *modifiers)
 {
@@ -2560,7 +2606,7 @@ dri2_export_dma_buf_image_query_mesa(_EGLDisplay *disp, _EGLImage *img,
 }
 
 static EGLBoolean
-dri2_export_dma_buf_image_mesa(_EGLDisplay *disp, _EGLImage *img, int *fds,
+dri2_export_dma_buf_image_mesa(struct _egl_display *disp, struct _egl_image *img, int *fds,
                                EGLint *strides, EGLint *offsets)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
@@ -2617,8 +2663,8 @@ dri2_export_dma_buf_image_mesa(_EGLDisplay *disp, _EGLImage *img, int *fds,
 
 #endif
 
-_EGLImage *
-dri2_create_image_khr(_EGLDisplay *disp, _EGLContext *ctx, EGLenum target,
+struct _egl_image *
+dri2_create_image_khr(struct _egl_display *disp, struct _egl_context *ctx, EGLenum target,
                       EGLClientBuffer buffer, const EGLint *attr_list)
 {
    switch (target) {
@@ -2649,7 +2695,7 @@ dri2_create_image_khr(_EGLDisplay *disp, _EGLContext *ctx, EGLenum target,
 }
 
 static EGLBoolean
-dri2_destroy_image_khr(_EGLDisplay *disp, _EGLImage *image)
+dri2_destroy_image_khr(struct _egl_display *disp, struct _egl_image *image)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    struct dri2_egl_image *dri2_img = dri2_egl_image(image);
@@ -2667,7 +2713,7 @@ dri2_destroy_image_khr(_EGLDisplay *disp, _EGLImage *image)
 static void
 dri2_wl_reference_buffer(void *user_data, int fd, struct wl_drm_buffer *buffer)
 {
-   _EGLDisplay *disp = user_data;
+   struct _egl_display *disp = user_data;
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
 
    buffer->driver_buffer = dri2_from_dma_bufs(
@@ -2683,7 +2729,7 @@ dri2_wl_release_buffer(void *user_data, struct wl_drm_buffer *buffer)
 }
 
 static EGLBoolean
-dri2_bind_wayland_display_wl(_EGLDisplay *disp, struct wl_display *wl_dpy)
+dri2_bind_wayland_display_wl(struct _egl_display *disp, struct wl_display *wl_dpy)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    const struct wayland_drm_callbacks wl_drm_callbacks = {
@@ -2730,7 +2776,7 @@ fail:
 }
 
 static EGLBoolean
-dri2_unbind_wayland_display_wl(_EGLDisplay *disp, struct wl_display *wl_dpy)
+dri2_unbind_wayland_display_wl(struct _egl_display *disp, struct wl_display *wl_dpy)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
 
@@ -2744,7 +2790,7 @@ dri2_unbind_wayland_display_wl(_EGLDisplay *disp, struct wl_display *wl_dpy)
 }
 
 static EGLBoolean
-dri2_query_wayland_buffer_wl(_EGLDisplay *disp,
+dri2_query_wayland_buffer_wl(struct _egl_display *disp,
                              struct wl_resource *buffer_resource,
                              EGLint attribute, EGLint *value)
 {
@@ -2802,10 +2848,10 @@ dri2_egl_unref_sync(struct dri2_egl_display *dri2_dpy,
    }
 }
 
-static _EGLSync *
-dri2_create_sync(_EGLDisplay *disp, EGLenum type, const EGLAttrib *attrib_list)
+static struct _egl_sync *
+dri2_create_sync(struct _egl_display *disp, EGLenum type, const EGLAttrib *attrib_list)
 {
-   _EGLContext *ctx = _eglGetCurrentContext();
+   struct _egl_context *ctx = _eglGetCurrentContext();
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
    struct dri2_egl_sync *dri2_sync;
@@ -2901,7 +2947,7 @@ fail:
 }
 
 static EGLBoolean
-dri2_destroy_sync(_EGLDisplay *disp, _EGLSync *sync)
+dri2_destroy_sync(struct _egl_display *disp, struct _egl_sync *sync)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    struct dri2_egl_sync *dri2_sync = dri2_egl_sync(sync);
@@ -2932,7 +2978,7 @@ dri2_destroy_sync(_EGLDisplay *disp, _EGLSync *sync)
 }
 
 static EGLint
-dri2_dup_native_fence_fd(_EGLDisplay *disp, _EGLSync *sync)
+dri2_dup_native_fence_fd(struct _egl_display *disp, struct _egl_sync *sync)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
    struct dri2_egl_sync *dri2_sync = dri2_egl_sync(sync);
@@ -2961,7 +3007,7 @@ dri2_dup_native_fence_fd(_EGLDisplay *disp, _EGLSync *sync)
 }
 
 static void
-dri2_set_blob_cache_funcs(_EGLDisplay *disp, EGLSetBlobFuncANDROID set,
+dri2_set_blob_cache_funcs(struct _egl_display *disp, EGLSetBlobFuncANDROID set,
                           EGLGetBlobFuncANDROID get)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
@@ -2970,10 +3016,10 @@ dri2_set_blob_cache_funcs(_EGLDisplay *disp, EGLSetBlobFuncANDROID set,
 }
 
 static EGLint
-dri2_client_wait_sync(_EGLDisplay *disp, _EGLSync *sync, EGLint flags,
+dri2_client_wait_sync(struct _egl_display *disp, struct _egl_sync *sync, EGLint flags,
                       EGLTime timeout)
 {
-   _EGLContext *ctx = _eglGetCurrentContext();
+   struct _egl_context *ctx = _eglGetCurrentContext();
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
    struct dri2_egl_sync *dri2_sync = dri2_egl_sync(sync);
@@ -3063,7 +3109,7 @@ dri2_client_wait_sync(_EGLDisplay *disp, _EGLSync *sync, EGLint flags,
 }
 
 static EGLBoolean
-dri2_signal_sync(_EGLDisplay *disp, _EGLSync *sync, EGLenum mode)
+dri2_signal_sync(struct _egl_display *disp, struct _egl_sync *sync, EGLenum mode)
 {
    struct dri2_egl_sync *dri2_sync = dri2_egl_sync(sync);
    EGLint ret;
@@ -3088,9 +3134,9 @@ dri2_signal_sync(_EGLDisplay *disp, _EGLSync *sync, EGLenum mode)
 }
 
 static EGLint
-dri2_server_wait_sync(_EGLDisplay *disp, _EGLSync *sync)
+dri2_server_wait_sync(struct _egl_display *disp, struct _egl_sync *sync)
 {
-   _EGLContext *ctx = _eglGetCurrentContext();
+   struct _egl_context *ctx = _eglGetCurrentContext();
    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
    struct dri2_egl_sync *dri2_sync = dri2_egl_sync(sync);
 
@@ -3100,7 +3146,7 @@ dri2_server_wait_sync(_EGLDisplay *disp, _EGLSync *sync)
 }
 
 static int
-dri2_interop_query_device_info(_EGLDisplay *disp, _EGLContext *ctx,
+dri2_interop_query_device_info(struct _egl_display *disp, struct _egl_context *ctx,
                                struct mesa_glinterop_device_info *out)
 {
    struct dri2_egl_context *dri2_ctx = dri2_egl_context(ctx);
@@ -3109,7 +3155,7 @@ dri2_interop_query_device_info(_EGLDisplay *disp, _EGLContext *ctx,
 }
 
 static int
-dri2_interop_export_object(_EGLDisplay *disp, _EGLContext *ctx,
+dri2_interop_export_object(struct _egl_display *disp, struct _egl_context *ctx,
                            struct mesa_glinterop_export_in *in,
                            struct mesa_glinterop_export_out *out)
 {
@@ -3119,7 +3165,7 @@ dri2_interop_export_object(_EGLDisplay *disp, _EGLContext *ctx,
 }
 
 static int
-dri2_interop_flush_objects(_EGLDisplay *disp, _EGLContext *ctx, unsigned count,
+dri2_interop_flush_objects(struct _egl_display *disp, struct _egl_context *ctx, unsigned count,
                            struct mesa_glinterop_export_in *objects,
                            struct mesa_glinterop_flush_out *out)
 {
@@ -3130,7 +3176,7 @@ dri2_interop_flush_objects(_EGLDisplay *disp, _EGLContext *ctx, unsigned count,
 }
 
 static EGLBoolean
-dri2_query_supported_compression_rates(_EGLDisplay *disp, _EGLConfig *config,
+dri2_query_supported_compression_rates(struct _egl_display *disp, struct _egl_config *config,
                                        const EGLAttrib *attr_list,
                                        EGLint *rates, EGLint rate_size,
                                        EGLint *num_rate)
@@ -3155,7 +3201,7 @@ dri2_query_supported_compression_rates(_EGLDisplay *disp, _EGLConfig *config,
    return EGL_TRUE;
 }
 
-const _EGLDriver _eglDriver = {
+const struct _egl_driver Driver = {
    .Initialize = dri2_initialize,
    .Terminate = dri2_terminate,
    .CreateContext = dri2_create_context,

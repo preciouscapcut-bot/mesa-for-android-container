@@ -208,7 +208,6 @@ OM_PPLOD = op_mod('pplod', BaseType.bool)
 OM_TAO = op_mod('tao', BaseType.bool)
 OM_SOO = op_mod('soo', BaseType.bool)
 OM_SNO = op_mod('sno', BaseType.bool)
-OM_WRT = op_mod('wrt', BaseType.bool)
 OM_SB_MODE = op_mod_enum('sb_mode', [
    ('none', ''),
    ('rawdata', 'rawdata'),
@@ -422,8 +421,13 @@ O_ATOMIC = hw_op('atomic', [OM_OLCHK, OM_EXEC_CND, OM_END, OM_ATOM_OP], 1, 2)
 
 O_SMP = hw_op('smp', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
                                     OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,
-                                    OM_SNO, OM_WRT, OM_SB_MODE, OM_MCU_CACHE_MODE_LD,
+                                    OM_SNO, OM_SB_MODE, OM_MCU_CACHE_MODE_LD,
                                     OM_ARRAY, OM_INTEGER, OM_SCHEDSWAP, OM_F16], 1, 6)
+
+O_SMP_WRT = hw_op('smp.wrt', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
+                                            OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,
+                                            OM_SNO, OM_SB_MODE, OM_MCU_CACHE_MODE_ST,
+                                            OM_ARRAY, OM_INTEGER, OM_SCHEDSWAP, OM_F16], 0, 6)
 
 O_ALPHATST = hw_op('alphatst', OM_ALU_RPT1, 1, 4)
 
@@ -533,8 +537,21 @@ O_MOV_OFFSET = pseudo_op('mov.offset', OM_ALU + [OM_OFFSET_SD], 1, 2)
 O_VEC = pseudo_op('vec', [OM_EXEC_CND], 1, VARIABLE)
 O_COMP = pseudo_op('comp', [], 1, 2)
 O_FENCE = pseudo_op('fence')
+O_FLUSH_DMA = pseudo_op('flush.dma', [], 1, 1)
 
 O_OP_ATOMIC_OFFSET = pseudo_op('op.atomic.offset', OM_ALU_ATOMEXT + [OM_ATOM_OP], 2, 4, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+
+O_DYNIDX = pseudo_op('dynidx', [OM_EXEC_CND, OM_RPT], 2, 4)
+
+O_SMP_DYNIDX = pseudo_op('smp.dynidx', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
+                                                      OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,
+                                                      OM_SNO, OM_SB_MODE, OM_MCU_CACHE_MODE_LD,
+                                                      OM_ARRAY, OM_INTEGER, OM_SCHEDSWAP, OM_F16], 1, 10)
+
+O_SMP_WRT_DYNIDX = pseudo_op('smp.wrt.dynidx', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
+                                                              OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,
+                                                              OM_SNO, OM_SB_MODE, OM_MCU_CACHE_MODE_ST,
+                                                              OM_ARRAY, OM_INTEGER, OM_SCHEDSWAP, OM_F16], 0, 10)
 
 O_BREAK = pseudo_op('break', [OM_EXEC_CND])
 O_CONTINUE = pseudo_op('continue', [OM_EXEC_CND])

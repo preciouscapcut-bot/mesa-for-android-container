@@ -20,7 +20,7 @@
 static void
 kk_flush_compute_state(struct kk_cmd_buffer *cmd)
 {
-   mtl_compute_encoder *encoder = cs_get_compute(cmd, true);
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
 
    // Fill Metal argument buffer with descriptor set addresses
    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
@@ -30,9 +30,8 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
    if (desc->root_dirty)
       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
 
-   struct kk_ptr root_buffer = desc->root.root_buffer;
-   if (root_buffer.gpu)
-      kk_cmd_bind_root_to_argument_table(cmd, root_buffer.gpu);
+   if (desc->root.addr)
+      kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
 
    mtl_compute_set_pipeline_state(
       encoder, cmd->state.shaders[MESA_SHADER_COMPUTE]->pipeline.cs);
@@ -56,6 +55,11 @@ kk_predicate_compute(struct kk_cmd_buffer *cmd, uint64_t indirect_addr_out,
       libkk_predicate_indirect_neq_zero(cmd, grid, false, indirect_addr_out,
                                         indirect_addr_in, cond_addr, 3u, 3u);
    }
+
+   /* Make indirect count visible. */
+   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                    MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -81,7 +85,7 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
    struct mtl_size local_size = cs->info.cs.local_size;
 
-   mtl_compute_encoder *encoder = cs_get_compute(cmd, true);
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
    if (cmd->state.cond_render.enabled) {
       /* Convert to indirect for predication */
       VkDispatchIndirectCommand indirect = {
@@ -111,6 +115,8 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
       kk_flush_compute_state(cmd);
       mtl_dispatch_threads(encoder, grid_size, local_size);
    }
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -130,7 +136,7 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
    struct mtl_size local_size = cs->info.cs.local_size;
 
-   mtl_compute_encoder *encoder = cs_get_compute(cmd, true);
+   mtl_compute_encoder *encoder = cs_get_compute(cmd);
    if (cmd->state.cond_render.enabled) {
       struct kk_ptr patched =
          kk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 4u);
@@ -149,4 +155,6 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
       mtl_dispatch_threadgroups_with_indirect_buffer(
          encoder, pInfo->addressRange.address, local_size);
    }
+
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
 }

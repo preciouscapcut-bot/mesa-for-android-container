@@ -7,19 +7,19 @@ traces:
   0ad/0ad-v2.trace:
     gl-zink-anv-adl:
       label: [no-perf]
-      checksum: 0d04e54fa259d407433a7925c739900a
+      checksum: 9dc55abb7806f0116770a5a1a389c342
     gl-zink-anv-tgl:
-      checksum: 0d04e54fa259d407433a7925c739900a
+      checksum: 9dc55abb7806f0116770a5a1a389c342
     zink-radv-vangogh:
-      checksum: af9bfe82e2183ce2c3c30be9b8630069
+      checksum: e8b72709c317d19b5eaf58712f53dccd
     zink-radv-gfx1201:
-      checksum: af9bfe82e2183ce2c3c30be9b8630069
+      checksum: e8b72709c317d19b5eaf58712f53dccd
 
   behdad-glyphy/glyphy-v2.trace:
     gl-zink-anv-adl:
-      checksum: b743608724c13bc4105e95385fc2b810
+      checksum: d1976bf8d7d93d7cdaea5ff8330a73ab
     gl-zink-anv-tgl:
-      checksum: b743608724c13bc4105e95385fc2b810
+      checksum: d1976bf8d7d93d7cdaea5ff8330a73ab
     zink-radv-vangogh:
       checksum: 94022b587403bf5cf68ee6aeb7dd436f
     zink-radv-gfx1201:
@@ -50,13 +50,13 @@ traces:
 
   blender/blender-demo-ellie_pose.trace:
     gl-zink-anv-adl:
-      checksum: ddae9bcbff102e46739454eaa09772c0
+      checksum: c0b433fa9f758e3161af2bab57fbbdf4
     gl-zink-anv-tgl:
-      checksum: ddae9bcbff102e46739454eaa09772c0
+      checksum: c0b433fa9f758e3161af2bab57fbbdf4
     zink-radv-vangogh:
-      checksum: c6a14ab73815748450f4feaf50fa9f2e
+      checksum: 1f53ccee90d1e7bf00a366d70158596f
     zink-radv-gfx1201:
-      checksum: c6a14ab73815748450f4feaf50fa9f2e
+      checksum: 1f53ccee90d1e7bf00a366d70158596f
 
   glxgears/glxgears-2-v2.trace:
     gl-zink-anv-adl:
@@ -71,13 +71,13 @@ traces:
   gputest/furmark-v2.trace:
     gl-zink-anv-adl:
       label: [no-perf]
-      checksum: 70f5d9f85fb3fc968388cc4c5b4ad389
+      checksum: fc9dcf473b7367efeec392d2d431855b
     gl-zink-anv-tgl:
-      checksum: 70f5d9f85fb3fc968388cc4c5b4ad389
+      checksum: fc9dcf473b7367efeec392d2d431855b
     zink-radv-vangogh:
-      checksum: 2445463aefa9cb45cb4f2d1025053ac2
+      checksum: de37946af49e6d60f82480c71a8af550
     zink-radv-gfx1201:
-      checksum: 2445463aefa9cb45cb4f2d1025053ac2
+      checksum: de37946af49e6d60f82480c71a8af550
 
   gputest/triangle-v2.trace:
     gl-zink-anv-adl:
@@ -99,9 +99,9 @@ traces:
       checksum: dbe1de4e2e812413f173ea6c423117ff
       text: "'egl_platform.cpp( 227) - Error   - Couldn't find a suitable EGL config' -- revisit when we can turn on X11?"
     zink-radv-vangogh:
-      checksum: b09d4cd898f3bd6629890fc8e7ee5ec1
+      checksum: 8e122e71c2e716d0d2e9deeafef3849c
     zink-radv-gfx1201:
-      checksum: 4d38468286742d9bfcd8cfb6118acc8a
+      checksum: 6b4ada1083fb899d90864a3bcb42a356
 
   gputest/pixmark-julia-fp32-v2.trace:
     gl-zink-anv-adl:
@@ -109,9 +109,9 @@ traces:
     gl-zink-anv-tgl:
       checksum: 83a21aa3f856af2d38e8be8391f58611
     zink-radv-vangogh:
-      checksum: f0c9eed59a70fe69a2ba36e3fdbee297
+      checksum: 7a880902514db1c8b51acde75f98876d
     zink-radv-gfx1201:
-      checksum: f0c9eed59a70fe69a2ba36e3fdbee297
+      checksum: 7a880902514db1c8b51acde75f98876d
 
   gputest/pixmark-julia-fp64-v2.trace:
     gl-zink-anv-adl:
@@ -126,15 +126,15 @@ traces:
   gputest/pixmark-volplosion-v2.trace:
     gl-zink-anv-adl:
       label: [no-perf]
-      checksum: 4b533d691227f26e258ad622a428cc24
+      checksum: c4ae80a143de76e137e5dd406586a459
       text: Different rendering from iris, but still looks correct (common result with this trace)
     gl-zink-anv-tgl:
-      checksum: 4b533d691227f26e258ad622a428cc24
+      checksum: c4ae80a143de76e137e5dd406586a459
       text: Different rendering from iris, but still looks correct (common result with this trace)
     zink-radv-vangogh:
-      checksum: 143603c47d958c6ad7f05e2fb5268bb7
+      checksum: 5abbd6c7ddb0ccf6e6c836fc3f9f2340
     zink-radv-gfx1201:
-      checksum: 143603c47d958c6ad7f05e2fb5268bb7
+      checksum: 5abbd6c7ddb0ccf6e6c836fc3f9f2340
 
   gputest/plot3d-v2.trace:
     gl-zink-anv-adl:
@@ -142,40 +142,40 @@ traces:
     gl-zink-anv-tgl:
       checksum: 8d32486f770f91a2a7cb13cda9f7da07
     zink-radv-vangogh:
-      checksum: 2917b73e030ac8b6be92b9bf3a1574ea
+      checksum: cb1f5c296f30a097208129ba5c3c0a7d
     zink-radv-gfx1201:
-      checksum: 6d4ece4f35de001bd5e25876e8ed96df
+      checksum: 290a937069c0a3aced3b8cf7858dfa7f
 
   gputest/tessmark-v2.trace:
     gl-zink-anv-adl:
       label: [no-perf]
-      checksum: 04a5a9b7cbc88d8a66c33b5f1c08294d
+      checksum: 1b80c021a7a80d9fb4d7bc23a564a8f6
     gl-zink-anv-tgl:
-      checksum: 04a5a9b7cbc88d8a66c33b5f1c08294d
+      checksum: 1b80c021a7a80d9fb4d7bc23a564a8f6
     zink-radv-vangogh:
-      checksum: cb5220d7e102b43ce3d778414f547bab
+      checksum: 320fd720eef61b320bd0cc422d7b683e
     zink-radv-gfx1201:
-      checksum: cb5220d7e102b43ce3d778414f547bab
+      checksum: 320fd720eef61b320bd0cc422d7b683e
 
   humus/AmbientAperture-v2.trace:
     gl-zink-anv-adl:
-      checksum: 0f3b7351a84e1e6f15430f8766af4b4c
+      checksum: 0bb0e9caf5820f4ead2391ed69791505
     gl-zink-anv-tgl:
-      checksum: 0f3b7351a84e1e6f15430f8766af4b4c
+      checksum: 0bb0e9caf5820f4ead2391ed69791505
     zink-radv-vangogh:
-      checksum: fae285449fe53b508c22e2265b534523
+      checksum: 3116a6d5ee7af051f0057821fbb4b0bf
     zink-radv-gfx1201:
-      checksum: 31566f62731204fe422d22db9c5ba759
+      checksum: 7e5942c0f9b82031241a4344012c5c85
 
   humus/Portals-v2.trace:
     gl-zink-anv-adl:
-      checksum: a37699d09e61a842fc909f0c4fb72cf1
+      checksum: ae4dd23b6d3eac332d61cf3e28e968a4
     gl-zink-anv-tgl:
-      checksum: a37699d09e61a842fc909f0c4fb72cf1
+      checksum: ae4dd23b6d3eac332d61cf3e28e968a4
     zink-radv-vangogh:
-      checksum: d550180c4f2b692cb1172476979278eb
+      checksum: 33493c7ab4040c37edb2bcbac27553bb
     zink-radv-gfx1201:
-      checksum: 82c0181e02c83b8b7cbaab936382f2f5
+      checksum: 05b7c02d32e7fa8ad6ce81da403c94f0
 
   humus/CelShading-v2.trace:
     gl-zink-anv-adl:
@@ -183,9 +183,9 @@ traces:
     gl-zink-anv-tgl:
       checksum: 68f20f660b9d812083066342398fe1b0
     zink-radv-vangogh:
-      checksum: 12a801d2fb5458c76101af537f98dadb
+      checksum: b724bf5c446505979545553a8c91a1dd
     zink-radv-gfx1201:
-      checksum: 0ac0c9af59e9f269bdef3af1f903d49c
+      checksum: 7486c88cffc5a0909a5083ba3569c513
 
   humus/DynamicBranching3-v2.trace:
     gl-zink-anv-adl:
@@ -203,9 +203,9 @@ traces:
     gl-zink-anv-tgl:
       checksum: b09d83a5887b19ceaaaf0ac69c6a0af4
     zink-radv-vangogh:
-      checksum: 5c9df331e49f519d34a47c848bd8e667
+      checksum: 39925d40dc7964539d6162fcd01874ed
     zink-radv-gfx1201:
-      checksum: 5c9df331e49f519d34a47c848bd8e667
+      checksum: 39925d40dc7964539d6162fcd01874ed
 
   humus/RaytracedShadows-v2.trace:
     gl-zink-anv-adl:
@@ -218,7 +218,10 @@ traces:
       text: oscillates between the two checksums above
       label: [skip, flakes]
     zink-radv-gfx1201:
-      checksum: be4f37153200f03674134578238f679c
+      # checksum: be4f37153200f03674134578238f679c
+      # checksum: b9cbca1fbe8ad1dd985e9760bc51c5a7
+      text: depends on whether the async optimized pipeline is ready
+      label: [skip, flakes]
 
   humus/VolumetricFogging2-v2.trace:
     gl-zink-anv-adl:
@@ -227,19 +230,19 @@ traces:
     gl-zink-anv-tgl:
       checksum: 354a0046d81981a5227691fd8401d8ef
     zink-radv-vangogh:
-      checksum: 0ca2c7071f990aaf91d6f35286ee0ecf
+      checksum: 09e81708d8a1d8367ea4cd08f10dcbdc
     zink-radv-gfx1201:
-      checksum: 0ca2c7071f990aaf91d6f35286ee0ecf
+      checksum: 09e81708d8a1d8367ea4cd08f10dcbdc
 
   neverball/neverball-v2.trace:
     gl-zink-anv-adl:
-      checksum: 476a3e154a2564c9b136705cfdcf36de
+      checksum: 0f2d9664dc0983f87068a7e487b3824d
     gl-zink-anv-tgl:
-      checksum: 476a3e154a2564c9b136705cfdcf36de
+      checksum: 0f2d9664dc0983f87068a7e487b3824d
     zink-radv-vangogh:
-      checksum: 5320cc353f38d5931815fafaadb041b6
+      checksum: 36700e275e47c703c6cb6f1db901653e
     zink-radv-gfx1201:
-      checksum: 49feb0609eddcd7c5ddc61dc1e2b71dc
+      checksum: 6c1a6e07780bb778ff07508455400f24
 
   paraview/pv-manyspheres-v2.trace:
     gl-zink-anv-adl:
@@ -249,9 +252,9 @@ traces:
     gl-zink-anv-tgl:
       checksum: 190153b6437f7063a6853ca94e5914f2
     zink-radv-vangogh:
-      checksum: 862889bb790b8e13592146c0ba809c72
+      checksum: e1b7f349a7eaf63f18b5a4a9ac69d1fd
     zink-radv-gfx1201:
-      checksum: 862889bb790b8e13592146c0ba809c72
+      checksum: e1b7f349a7eaf63f18b5a4a9ac69d1fd
 
   paraview/pv-waveletcontour-v2.trace:
     gl-zink-anv-adl:
@@ -259,11 +262,11 @@ traces:
       checksum: be4aba8a24e2bd2beb068d0c9c89dfcb
       text: Crashes on nissa, but seemed to pass on brya
     gl-zink-anv-tgl:
-      checksum: be4aba8a24e2bd2beb068d0c9c89dfcb
+      checksum: 3a733fc18bee55c4a4d97a44761ec6ed
     zink-radv-vangogh:
-      checksum: f74edfef3872c7367fec48d4a28002c4
+      checksum: ee4a8536e565b6ba91ed77d41b5cc068
     zink-radv-gfx1201:
-      checksum: f74edfef3872c7367fec48d4a28002c4
+      checksum: ee4a8536e565b6ba91ed77d41b5cc068
 
   paraview/pv-waveletvolume-v2.trace:
     gl-zink-anv-adl:
@@ -273,7 +276,10 @@ traces:
     gl-zink-anv-tgl:
       checksum: b36c25e52624cbf8dab73b6acecb8e84
     zink-radv-vangogh:
-      checksum: efafc2996298a0c3f91a8dd0a718b32d
+      # checksum: efafc2996298a0c3f91a8dd0a718b32d
+      # checksum: 300b70c951f44e6d321a97626ca52b8a
+      text: oscillates between the two checksums above
+      label: [skip, flakes]
     zink-radv-gfx1201:
       checksum: efafc2996298a0c3f91a8dd0a718b32d
 
@@ -315,13 +321,13 @@ traces:
   ror/ror-default.trace:
     gl-zink-anv-adl:
       label: [no-perf]
-      checksum: d7b07cb1f6fdc6949bdaf84d2173e24b
+      checksum: 037eef0b288cc6e9e37bb2334edb7368
     gl-zink-anv-tgl:
-      checksum: d7b07cb1f6fdc6949bdaf84d2173e24b
+      checksum: 037eef0b288cc6e9e37bb2334edb7368
     zink-radv-vangogh:
-      checksum: f7d6140727ab868bbac1989654af4d47
+      checksum: 634977064ab20dffc8868d9a075a9f40
     zink-radv-gfx1201:
-      checksum: f7d6140727ab868bbac1989654af4d47
+      checksum: 634977064ab20dffc8868d9a075a9f40
 
   supertuxkart/supertuxkart-antediluvian-abyss.rdc:
     gl-zink-anv-adl:
@@ -333,9 +339,9 @@ traces:
       checksum: 0af2faa0d9183c1bc4dc7612befe1f0a
       text: "'egl_platform.cpp( 227) - Error   - Couldn't find a suitable EGL config' -- revisit when we can turn on X11?"
     zink-radv-vangogh:
-      checksum: b501ff9ff123d45809d9ce609c9a4d03
+      checksum: 084a8e003d6c1f872db33fa634d5bc77
     zink-radv-gfx1201:
-      checksum: 3a4216d4da6a5f17c8659d7cdefad9ad
+      checksum: 16b9cc9fe3993b95173c089fc4173525
 
   supertuxkart/supertuxkart-menu.rdc:
     gl-zink-anv-adl:
@@ -361,9 +367,9 @@ traces:
       checksum: ca0b64f1a62e01765146be8391eae636
       text: "'egl_platform.cpp( 227) - Error   - Couldn't find a suitable EGL config' -- revisit when we can turn on X11?"
     zink-radv-vangogh:
-      checksum: c824b3bc569c722357ca87ce5079c84f
+      checksum: 95349736f16c729c1e6b19a911d026c3
     zink-radv-gfx1201:
-      checksum: b3fdac56b33b7ca30df77f517b5b96f7
+      checksum: 2a3af255911d622b5ec00c901dc85ea6
 
   unvanquished/unvanquished-lowest.trace:
     gl-zink-anv-adl:
@@ -371,28 +377,19 @@ traces:
     gl-zink-anv-tgl:
       checksum: 7789205e8b4d160dc81e3684f0627a38
     zink-radv-vangogh:
-      # checksum: b7393d5d8c0aa09485880ccd6310fed8
-      # checksum: 8697a6c6d4f360bfdc008d6a30588799
-      text: oscillates between the two checksums above
-      label: [skip, flakes]
+      checksum: f2d7e725e1283562fa7f5bc159709d94
     zink-radv-gfx1201:
-      # checksum: b7393d5d8c0aa09485880ccd6310fed8
-      # checksum: 870de613d477af42e9b3f81a081d4e7f
-      text: oscillates between the two checksums above
-      label: [skip, flakes]
+      checksum: f2d7e725e1283562fa7f5bc159709d94
 
   unvanquished/unvanquished-ultra.trace:
     gl-zink-anv-adl:
-      checksum: 026dde18e934e7ce3e36eb13ea8e975c
+      checksum: 7791755c957b55bfc5d30befe1e1f20d
     gl-zink-anv-tgl:
-      checksum: 026dde18e934e7ce3e36eb13ea8e975c
+      checksum: 7791755c957b55bfc5d30befe1e1f20d
     zink-radv-vangogh:
-      checksum: 9df8f5c18d8dfc09530071dedcf87120
+      checksum: e682e6dacea25f4813139f940e1c091d
     zink-radv-gfx1201:
-      # checksum: 08f44ba93a13220f5e6db3a00e6449ea
-      # checksum: 5078d9c5d272fa231da4d960c90baead
-      text: oscillates between the two checksums above
-      label: [skip, flakes]
+      checksum: e682e6dacea25f4813139f940e1c091d
 
   valve/counterstrike-v2.trace:
     gl-zink-anv-adl:
@@ -404,9 +401,9 @@ traces:
       checksum: 148ec1105f5f14c90cb756a178cef264
       text: note that this trace is stable on freedreno
     zink-radv-vangogh:
-      checksum: 78fc23919ecc301aef4fb0c3ddc5c195
+      checksum: b22a3f74b7f10dad2959fb26c61bbb12
     zink-radv-gfx1201:
-      checksum: 78fc23919ecc301aef4fb0c3ddc5c195
+      checksum: b22a3f74b7f10dad2959fb26c61bbb12
 
   valve/counterstrike-source-v2.trace:
     gl-zink-anv-adl:
@@ -422,18 +419,18 @@ traces:
       checksum: d5eb7d064ca31cb316e853a082a3950d
       text: occasional segfaults
     zink-radv-vangogh:
-      checksum: 35acc6074be4f9947561f98a812107d2
+      checksum: f48691aa23c92bc08a8b5a875b52732c
     zink-radv-gfx1201:
-      checksum: 84e272f12cce5d4cddb198906de5b5ea
+      checksum: f88a02a9faa7980994b8badf338273f3
 
   valve/half-life-2-v2.trace:
     gl-zink-anv-adl:
       label: [no-perf]
-      checksum: 8deac48993e4515589a7165e8bd14f25
+      checksum: 54149c9a6560176436600bfe8fe2ae1f
     gl-zink-anv-tgl:
-      checksum: 8deac48993e4515589a7165e8bd14f25
+      checksum: 54149c9a6560176436600bfe8fe2ae1f
     zink-radv-vangogh:
-      checksum: 9fd8f9dc12452d6b0fbf45ebcdf03929
+      checksum: bff7ca08028a160531225f6c8ff1bc0f
     zink-radv-gfx1201:
       checksum: 75523dc585035a89d272cce0b29e4bc4
 
@@ -443,7 +440,7 @@ traces:
       checksum: 3683fd5bb2224d6f4a1c47c1eab277d9
       text: 'MESA: error: ZINK: vkQueueSubmit failed (VK_ERROR_DEVICE_LOST)'
     gl-zink-anv-tgl:
-      checksum: 3683fd5bb2224d6f4a1c47c1eab277d9
+      checksum: a10392dbca5b15cc76468a3a819b9d4d
     zink-radv-vangogh:
       checksum: a5705312e346cec828fe26b1c19b4cfe
     zink-radv-gfx1201:
@@ -457,16 +454,16 @@ traces:
       checksum: be68b8d39e665a64824ea37703654a8a
       text: occasional checksum change
     zink-radv-vangogh:
-      checksum: 51d4649b2e415cfe595ae0243472fdd7
+      checksum: 6ec84def510bca2561ed037fe13aeb23
     zink-radv-gfx1201:
-      checksum: 51d4649b2e415cfe595ae0243472fdd7
+      checksum: 6ec84def510bca2561ed037fe13aeb23
 
   xonotic/xonotic-keybench-high-v2.trace:
     gl-zink-anv-adl:
-      checksum: 659ef8c91d9eeccd0dc603b196c2577c
+      checksum: 181424f3afd256108be63d8ea0669b6b
     gl-zink-anv-tgl:
-      checksum: 659ef8c91d9eeccd0dc603b196c2577c
+      checksum: 181424f3afd256108be63d8ea0669b6b
     zink-radv-vangogh:
-      checksum: f57b45209e0b685eda202e4c538a3695
+      checksum: df2e002047106ce071fa274e041baae1
     zink-radv-gfx1201:
-      checksum: f57b45209e0b685eda202e4c538a3695
+      checksum: df2e002047106ce071fa274e041baae1

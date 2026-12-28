@@ -62,6 +62,9 @@ rkt_buffer_map(struct pipe_context *pctx,
    assert(box->depth == 1);
 
    struct pipe_transfer *transfer = rzalloc(NULL, struct pipe_transfer);
+   if (!transfer)
+      return NULL;
+
    transfer->level = level;
    transfer->usage = usage;
    transfer->box = *box;
@@ -72,15 +75,26 @@ rkt_buffer_map(struct pipe_context *pctx,
    arg.timeout_ns = INT64_MAX;
 
    ret = drmIoctl(screen->fd, DRM_IOCTL_ROCKET_PREP_BO, &arg);
-   assert(ret != -1);
+   if (ret == -1)
+      goto free_transfer;
 
-   uint8_t *map = os_mmap(NULL, prsc->width0, PROT_READ | PROT_WRITE, MAP_SHARED,
-                          screen->fd, rsc->fake_offset);
-   assert(map != MAP_FAILED);
+   if (!rsc->map) {
+      void *map = os_mmap(NULL, prsc->width0, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, screen->fd, rsc->fake_offset);
+      if (map == MAP_FAILED)
+         goto free_transfer;
+
+      rsc->map = map;
+   }
 
    *out_transfer = transfer;
 
-   return map + box->x;
+   return (uint8_t *)rsc->map + box->x;
+
+free_transfer:
+   pipe_resource_reference(&transfer->resource, NULL);
+   ralloc_free(transfer);
+   return NULL;
 }
 
 static void
@@ -188,6 +202,9 @@ rkt_resource_destroy(struct pipe_screen *pscreen,
    int ret;
 
    arg.handle = rsc->handle;
+
+   if (rsc->map)
+      os_munmap(rsc->map, rsc->bo_size);
 
    ret = drmIoctl(screen->fd, DRM_IOCTL_GEM_CLOSE, &arg);
    assert(ret >= 0);

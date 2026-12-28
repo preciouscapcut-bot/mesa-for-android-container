@@ -409,6 +409,7 @@ flush_previous_aux_mode(struct iris_batch *batch,
    void *v_aux_usage = (void *) (uintptr_t)
       (aux_usage == ISL_AUX_USAGE_FCV_CCS_E ? ISL_AUX_USAGE_CCS_E :
        aux_usage == ISL_AUX_USAGE_HIZ_CCS_WT ? ISL_AUX_USAGE_HIZ_CCS :
+       aux_usage == ISL_AUX_USAGE_ZCS ? ISL_AUX_USAGE_HIZ_CCS :
        aux_usage);
 
    struct hash_entry *entry =
@@ -584,9 +585,9 @@ iris_mcs_exec(struct iris_context *ice,
       iris_blorp_surf_for_resource(batch, &dst_surf, &res->base.b,
                                    ISL_AUX_USAGE_NONE, 0, true);
 
-      blorp_copy(&blorp_batch, &src_surf, 0, 0, &dst_surf, 0, 0,
-                 0, 0, 0, 0, surf.surf->logical_level0_px.width,
-                 surf.surf->logical_level0_px.height);
+      blorp_blit_copy(&blorp_batch, &src_surf, 0, 0, &dst_surf, 0, 0,
+                      0, 0, 0, 0, surf.surf->logical_level0_px.width,
+                      surf.surf->logical_level0_px.height);
    } else {
       assert(op == ISL_AUX_OP_AMBIGUATE);
       blorp_mcs_ambiguate(&blorp_batch, &surf, start_layer, num_layers);
@@ -601,6 +602,7 @@ iris_depth_texture_aux_usage(const struct intel_device_info *devinfo,
                              const struct iris_resource *res)
 {
    switch (res->aux.usage) {
+   case ISL_AUX_USAGE_ZCS:
    case ISL_AUX_USAGE_HIZ_CCS_WT:
       /* Always support sampling with HIZ_CCS_WT.  Although the sampler
        * doesn't comprehend HiZ, write-through means that the correct data
@@ -711,8 +713,13 @@ iris_hiz_exec(struct iris_context *ice,
                                 res->aux.usage, level, true);
 
    struct blorp_batch blorp_batch;
-   blorp_batch_init(&ice->blorp, &blorp_batch, batch, 0);
+   blorp_batch_init(&ice->blorp, &blorp_batch, batch,
+                    batch->dfc_vp_sent && op == ISL_AUX_OP_FAST_CLEAR ?
+                    BLORP_BATCH_NO_HIZ_EMIT_DEPTH_CLEAR_VIEWPORT : 0);
    blorp_hiz_op(&blorp_batch, &surf, level, start_layer, num_layers, op);
+
+   batch->dfc_vp_sent = devinfo->ver >= 35;
+
    blorp_batch_finish(&blorp_batch);
 
    /* For gfx8-11, the following stalls and flushes are only documented to be
@@ -874,8 +881,9 @@ iris_resource_prepare_access(struct iris_context *ice,
             iris_mcs_exec(ice, batch, res, layer, 1, aux_op);
          } else if (isl_aux_usage_has_hiz(res->aux.usage)) {
             iris_hiz_exec(ice, batch, res, level, layer, 1, aux_op);
-         } else if (res->aux.usage == ISL_AUX_USAGE_STC_CCS) {
-            UNREACHABLE("iris doesn't resolve STC_CCS resources");
+         } else if (res->aux.usage == ISL_AUX_USAGE_ZCS ||
+                    res->aux.usage == ISL_AUX_USAGE_STC_CCS) {
+            UNREACHABLE("iris doesn't resolve ZCS and STC_CCS resources");
          } else {
             assert(isl_aux_usage_has_ccs(res->aux.usage));
             iris_resolve_color(ice, batch, res, level, layer, aux_op);
@@ -974,6 +982,7 @@ iris_resource_texture_aux_usage(struct iris_context *ice,
    const struct intel_device_info *devinfo = screen->devinfo;
 
    switch (res->aux.usage) {
+   case ISL_AUX_USAGE_ZCS:
    case ISL_AUX_USAGE_HIZ:
    case ISL_AUX_USAGE_HIZ_CCS:
    case ISL_AUX_USAGE_HIZ_CCS_WT:
@@ -1220,6 +1229,7 @@ iris_resource_render_aux_usage(struct iris_context *ice,
       return ISL_AUX_USAGE_NONE;
 
    switch (res->aux.usage) {
+   case ISL_AUX_USAGE_ZCS:
    case ISL_AUX_USAGE_HIZ:
    case ISL_AUX_USAGE_HIZ_CCS:
    case ISL_AUX_USAGE_HIZ_CCS_WT:

@@ -48,6 +48,7 @@ enum fd_param_id {
    FD_SYSPROF,       /* Settable (for CAP_SYS_ADMIN) param for system profiling */
    FD_VA_SIZE,       /* GPU virtual address size */
    FD_UCHE_TRAP_BASE,
+   FD_HIGHEST_BANK_BIT,
 };
 
 enum fd_reset_status {
@@ -191,6 +192,7 @@ void fd_device_disable_explicit_sync_heuristic(struct fd_device *dev);
 enum fd_features {
    FD_FEATURE_DIRECT_RESET = 1,
    FD_FEATURE_IMPORT_DMABUF = 2,
+   FD_FEATURE_KGSL = 4,
 };
 
 uint32_t fd_get_features(struct fd_device *dev);
@@ -312,9 +314,14 @@ void fd_bo_del(struct fd_bo *bo);
 void fd_bo_del_array(struct fd_bo **bos, int count);
 void fd_bo_del_list_nocache(struct list_head *list);
 int fd_bo_get_name(struct fd_bo *bo, uint32_t *name);
+/* Return the BO's handle in its owning device's namespace, not a handle for
+ * another device used for scanout.  Native KGSL BOs need not be dma-buf
+ * exportable to have a valid handle.  Suballocated BOs return zero.
+ */
 uint32_t fd_bo_handle(struct fd_bo *bo);
 int fd_bo_dmabuf_drm(struct fd_bo *bo);
 int fd_bo_dmabuf(struct fd_bo *bo);
+int fd_bo_sync_to_gpu(struct fd_bo *bo);
 uint32_t fd_bo_size(struct fd_bo *bo);
 void *fd_bo_map(struct fd_bo *bo);
 void fd_bo_upload(struct fd_bo *bo, void *src, unsigned off, unsigned len);

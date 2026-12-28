@@ -21,9 +21,13 @@
 void
 rc_init(struct radeon_compiler *c, const struct rc_regalloc_state *rs)
 {
+   const linear_opts pool_opts = {
+      .min_buffer_size = 8192,
+   };
+
    memset(c, 0, sizeof(*c));
 
-   memory_pool_init(&c->Pool);
+   c->Pool = linear_context_with_opts(NULL, &pool_opts);
    c->Program.Instructions.Prev = &c->Program.Instructions;
    c->Program.Instructions.Next = &c->Program.Instructions;
    c->Program.Instructions.U.I.Opcode = RC_OPCODE_ILLEGAL_OPCODE;
@@ -35,7 +39,7 @@ void
 rc_destroy(struct radeon_compiler *c)
 {
    rc_constants_destroy(&c->Program.Constants);
-   memory_pool_destroy(&c->Pool);
+   linear_free_context(c->Pool);
    free(c->ErrorMsg);
 }
 
@@ -103,7 +107,14 @@ rc_mark_unused_channels(struct radeon_compiler *c, void *user)
    for (struct rc_instruction *inst = c->Program.Instructions.Next;
         inst != &c->Program.Instructions; inst = inst->Next) {
 
-      rc_compute_sources_for_writemask(inst, inst->U.I.DstReg.WriteMask, srcmasks);
+      unsigned int writemask = inst->U.I.DstReg.WriteMask;
+      /* R500 predicates can write ALUResult without writing a register. */
+      if (inst->U.I.WriteALUResult == RC_ALURESULT_X)
+         writemask |= RC_MASK_X;
+      else if (inst->U.I.WriteALUResult == RC_ALURESULT_W)
+         writemask |= RC_MASK_W;
+
+      rc_compute_sources_for_writemask(inst, writemask, srcmasks);
 
       for (unsigned int src = 0; src < 3; ++src) {
          for (unsigned int chan = 0; chan < 4; ++chan) {
@@ -139,193 +150,6 @@ rc_calculate_inputs_outputs(struct radeon_compiler *c)
       if (opcode->HasDstReg) {
          if (inst->U.I.DstReg.File == RC_FILE_OUTPUT)
             c->Program.OutputsWritten |= 1U << inst->U.I.DstReg.Index;
-      }
-   }
-}
-
-/**
- * Rewrite the program such that a given output is duplicated.
- */
-void
-rc_copy_output(struct radeon_compiler *c, unsigned output, unsigned dup_output)
-{
-   unsigned tempreg = rc_find_free_temporary(c);
-   struct rc_instruction *inst;
-   struct rc_instruction *insert_pos = c->Program.Instructions.Prev;
-   struct rc_instruction *last_write_inst = NULL;
-   unsigned branch_depth = 0;
-   unsigned loop_depth = 0;
-   bool emit_after_control_flow = false;
-   unsigned num_writes = 0;
-
-   for (inst = c->Program.Instructions.Next; inst != &c->Program.Instructions; inst = inst->Next) {
-      const struct rc_opcode_info *opcode = rc_get_opcode_info(inst->U.I.Opcode);
-
-      if (inst->U.I.Opcode == RC_OPCODE_BGNLOOP)
-         loop_depth++;
-      if (inst->U.I.Opcode == RC_OPCODE_IF)
-         branch_depth++;
-      if ((inst->U.I.Opcode == RC_OPCODE_ENDLOOP && loop_depth--) ||
-          (inst->U.I.Opcode == RC_OPCODE_ENDIF && branch_depth--))
-         if (emit_after_control_flow && loop_depth == 0 && branch_depth == 0) {
-            insert_pos = inst;
-            emit_after_control_flow = false;
-         }
-
-      if (opcode->HasDstReg) {
-         if (inst->U.I.DstReg.File == RC_FILE_OUTPUT && inst->U.I.DstReg.Index == output) {
-            num_writes++;
-            inst->U.I.DstReg.File = RC_FILE_TEMPORARY;
-            inst->U.I.DstReg.Index = tempreg;
-            insert_pos = inst;
-            last_write_inst = inst;
-            if (loop_depth != 0 && branch_depth != 0)
-               emit_after_control_flow = true;
-         }
-      }
-   }
-
-   /* If there is only a single write, just duplicate the whole instruction instead.
-    * We can do this even when the single write was is a control flow.
-    */
-   if (num_writes == 1) {
-      last_write_inst->U.I.DstReg.File = RC_FILE_OUTPUT;
-      last_write_inst->U.I.DstReg.Index = output;
-
-      inst = rc_insert_new_instruction(c, last_write_inst);
-      struct rc_instruction *prev = inst->Prev;
-      struct rc_instruction *next = inst->Next;
-      memcpy(inst, last_write_inst, sizeof(struct rc_instruction));
-      inst->Prev = prev;
-      inst->Next = next;
-      inst->U.I.DstReg.Index = dup_output;
-   } else {
-      inst = rc_insert_new_instruction(c, insert_pos);
-      inst->U.I.Opcode = RC_OPCODE_MOV;
-      inst->U.I.DstReg.File = RC_FILE_OUTPUT;
-      inst->U.I.DstReg.Index = output;
-
-      inst->U.I.SrcReg[0].File = RC_FILE_TEMPORARY;
-      inst->U.I.SrcReg[0].Index = tempreg;
-      inst->U.I.SrcReg[0].Swizzle = RC_SWIZZLE_XYZW;
-
-      inst = rc_insert_new_instruction(c, inst);
-      inst->U.I.Opcode = RC_OPCODE_MOV;
-      inst->U.I.DstReg.File = RC_FILE_OUTPUT;
-      inst->U.I.DstReg.Index = dup_output;
-
-      inst->U.I.SrcReg[0].File = RC_FILE_TEMPORARY;
-      inst->U.I.SrcReg[0].Index = tempreg;
-      inst->U.I.SrcReg[0].Swizzle = RC_SWIZZLE_XYZW;
-   }
-
-   c->Program.OutputsWritten |= 1U << dup_output;
-}
-
-/**
- * Introduce standard code fragment to deal with fragment.position.
- */
-void
-rc_transform_fragment_wpos(struct radeon_compiler *c, unsigned wpos, unsigned new_input,
-                           int full_vtransform)
-{
-   struct rc_instruction *inst_rcp, *inst_mul, *inst_mad, *inst_mov, *inst;
-
-   c->Program.InputsRead &= ~(1U << wpos);
-   c->Program.InputsRead |= 1U << new_input;
-
-   /* Figure out what channels we actually need. */
-   unsigned usemask = 0;
-   for (inst = c->Program.Instructions.Next; inst != &c->Program.Instructions; inst = inst->Next) {
-      const struct rc_opcode_info *opcode = rc_get_opcode_info(inst->U.I.Opcode);
-      unsigned i;
-
-      for (i = 0; i < opcode->NumSrcRegs; i++) {
-         if (inst->U.I.SrcReg[i].File == RC_FILE_INPUT && inst->U.I.SrcReg[i].Index == wpos)
-            usemask |= rc_swizzle_to_writemask(inst->U.I.SrcReg[i].Swizzle);
-      }
-   }
-
-   /* perspective divide */
-   inst_rcp = rc_insert_new_instruction(c, &c->Program.Instructions);
-   inst_rcp->U.I.Opcode = RC_OPCODE_RCP;
-   /* Make sure there is no temp reusing, some later passes will depend on the SSA-like form. */
-   unsigned temp_reg_rcp = rc_find_free_temporary(c);
-
-   inst_rcp->U.I.DstReg.File = RC_FILE_TEMPORARY;
-   inst_rcp->U.I.DstReg.Index = temp_reg_rcp;
-   inst_rcp->U.I.DstReg.WriteMask = RC_MASK_W;
-
-   inst_rcp->U.I.SrcReg[0].File = RC_FILE_INPUT;
-   inst_rcp->U.I.SrcReg[0].Index = new_input;
-   inst_rcp->U.I.SrcReg[0].Swizzle = RC_SWIZZLE_WWWW;
-
-   inst_mul = rc_insert_new_instruction(c, inst_rcp);
-   inst_mul->U.I.Opcode = RC_OPCODE_MUL;
-   unsigned temp_reg_mul = rc_find_free_temporary(c);
-
-   inst_mul->U.I.DstReg.File = RC_FILE_TEMPORARY;
-   inst_mul->U.I.DstReg.Index = temp_reg_mul;
-   inst_mul->U.I.DstReg.WriteMask = RC_MASK_XYZ;
-
-   inst_mul->U.I.SrcReg[0].File = RC_FILE_INPUT;
-   inst_mul->U.I.SrcReg[0].Index = new_input;
-
-   inst_mul->U.I.SrcReg[1].File = RC_FILE_TEMPORARY;
-   inst_mul->U.I.SrcReg[1].Index = temp_reg_rcp;
-   inst_mul->U.I.SrcReg[1].Swizzle = RC_SWIZZLE_WWWW;
-
-   /* viewport transformation */
-   inst_mad = rc_insert_new_instruction(c, inst_mul);
-   inst_mad->U.I.Opcode = RC_OPCODE_MAD;
-   unsigned temp_reg_mad = rc_find_free_temporary(c);
-
-   inst_mad->U.I.DstReg.File = RC_FILE_TEMPORARY;
-   inst_mad->U.I.DstReg.Index = temp_reg_mad;
-   inst_mad->U.I.DstReg.WriteMask = RC_MASK_XYZ;
-
-   inst_mad->U.I.SrcReg[0].File = RC_FILE_TEMPORARY;
-   inst_mad->U.I.SrcReg[0].Index = temp_reg_mul;
-   inst_mad->U.I.SrcReg[0].Swizzle = RC_SWIZZLE_XYZ0;
-
-   inst_mad->U.I.SrcReg[1].File = RC_FILE_CONSTANT;
-   inst_mad->U.I.SrcReg[1].Swizzle = RC_SWIZZLE_XYZ0;
-
-   inst_mad->U.I.SrcReg[2].File = RC_FILE_CONSTANT;
-   inst_mad->U.I.SrcReg[2].Swizzle = RC_SWIZZLE_XYZ0;
-
-   if (usemask & RC_MASK_W) {
-      inst_mov = rc_insert_new_instruction(c, inst_mad);
-      inst_mov->U.I.Opcode = RC_OPCODE_MOV;
-
-      inst_mov->U.I.DstReg.File = RC_FILE_TEMPORARY;
-      inst_mov->U.I.DstReg.Index = temp_reg_mad;
-      inst_mov->U.I.DstReg.WriteMask = RC_MASK_W;
-
-      inst_mov->U.I.SrcReg[0].File = RC_FILE_TEMPORARY;
-      inst_mov->U.I.SrcReg[0].Index = temp_reg_rcp;
-      inst_mov->U.I.SrcReg[0].Swizzle = RC_SWIZZLE_WWWW;
-   }
-
-   if (full_vtransform) {
-      inst_mad->U.I.SrcReg[1].Index =
-         rc_constants_add_state(&c->Program.Constants, RC_STATE_R300_VIEWPORT_SCALE, 0);
-      inst_mad->U.I.SrcReg[2].Index =
-         rc_constants_add_state(&c->Program.Constants, RC_STATE_R300_VIEWPORT_OFFSET, 0);
-   } else {
-      inst_mad->U.I.SrcReg[1].Index = inst_mad->U.I.SrcReg[2].Index =
-         rc_constants_add_state(&c->Program.Constants, RC_STATE_R300_WINDOW_DIMENSION, 0);
-   }
-
-   for (inst = inst_mad->Next; inst != &c->Program.Instructions; inst = inst->Next) {
-      const struct rc_opcode_info *opcode = rc_get_opcode_info(inst->U.I.Opcode);
-      unsigned i;
-
-      for (i = 0; i < opcode->NumSrcRegs; i++) {
-         if (inst->U.I.SrcReg[i].File == RC_FILE_INPUT && inst->U.I.SrcReg[i].Index == wpos) {
-            inst->U.I.SrcReg[i].File = RC_FILE_TEMPORARY;
-            inst->U.I.SrcReg[i].Index = temp_reg_mad;
-         }
       }
    }
 }
@@ -406,16 +230,13 @@ rc_get_stats(struct radeon_compiler *c, struct rc_program_stats *s)
              * The only case when we don't want to add the cycles
              * penalty is when the texblock contains only kil.
              */
-            const struct rc_opcode_info *next_op = rc_get_opcode_info(tmp->Next->U.I.Opcode);
-            struct rc_instruction *second_next_instr = tmp->Next->Next;
-            const struct rc_opcode_info *second_next_op;
-            if (second_next_instr->Type == RC_INSTRUCTION_NORMAL) {
-               second_next_op = rc_get_opcode_info(second_next_instr->U.I.Opcode);
-            } else {
-               second_next_op = rc_get_opcode_info(second_next_instr->U.P.RGB.Opcode);
-            }
-            if (next_op->Opcode != RC_OPCODE_KIL ||
-                (second_next_instr->Type == RC_INSTRUCTION_NORMAL && second_next_op->HasTexture)) {
+            struct rc_instruction *next = tmp->Next;
+            while (next != &c->Program.Instructions && next->Type == RC_INSTRUCTION_NORMAL &&
+                   next->U.I.Opcode == RC_OPCODE_KIL)
+               next = next->Next;
+
+            if (next != &c->Program.Instructions && next->Type == RC_INSTRUCTION_NORMAL &&
+                rc_get_opcode_info(next->U.I.Opcode)->HasTexture) {
                s->num_cycles += 30;
                last_begintex = ip;
             }

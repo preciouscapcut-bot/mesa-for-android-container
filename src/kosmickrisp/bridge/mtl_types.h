@@ -45,6 +45,11 @@ typedef void mtl_allocation;
 typedef void mtl_compiler;
 typedef void mtl_argument_table_descriptor;
 typedef void mtl_argument_table;
+typedef void mtl_commit_options;
+typedef void mtl_counter_heap;
+
+struct mtl_feedback_data;
+typedef void (*mtl_feedback_handler_callback)(struct mtl_feedback_data *data);
 
 /** ENUMS */
 enum mtl_cpu_cache_mode {
@@ -151,6 +156,17 @@ enum mtl_store_action {
    MTL_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE = 5u,
 };
 
+enum mtl_depth_resolve_filter {
+   MTL_DEPTH_RESOLVE_FILTER_SAMPLE_0 = 0u,
+   MTL_DEPTH_RESOLVE_FILTER_MIN = 1u,
+   MTL_DEPTH_RESOLVE_FILTER_MAX = 2u,
+};
+
+enum mtl_stencil_resolve_filter {
+   MTL_STENCIL_RESOLVE_FILTER_SAMPLE_0 = 0u,
+   MTL_STENCIL_RESOLVE_FILTER_DEPTH_RESOLVED_SAMPLE = 1u,
+};
+
 enum mtl_texture_swizzle {
    MTL_TEXTURE_SWIZZLE_ZERO = 0,
    MTL_TEXTURE_SWIZZLE_ONE = 1,
@@ -191,6 +207,12 @@ enum mtl_sampler_mip_filter {
    MTL_SAMPLER_MIP_FILTER_LINEAR = 2,
 };
 
+enum mtl_sampler_reduction_mode {
+   MTL_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE = 0,
+   MTL_SAMPLER_REDUCTION_MODE_MINIMUM = 1,
+   MTL_SAMPLER_REDUCTION_MODE_MAXIMUM = 2,
+};
+
 enum mtl_compare_function {
    MTL_COMPARE_FUNCTION_NEVER = 0,
    MTL_COMPARE_FUNCTION_LESS = 1,
@@ -211,6 +233,12 @@ enum mtl_cull_mode {
    MTL_CULL_MODE_NONE = 0,
    MTL_CULL_MODE_FRONT = 1,
    MTL_CULL_MODE_BACK = 2,
+};
+
+enum mtl_visibility_options {
+   MTL_VISIBILITY_OPTION_NONE = 0,
+   MTL_VISIBILITY_OPTION_DEVICE = 1 << 0,
+   MTL_VISIBILITY_OPTION_RESOURCE_ALIAS = 1 << 1,
 };
 
 enum mtl_visibility_result_mode {
@@ -248,6 +276,9 @@ enum mtl_stages {
        MTL_STAGE_MACHINE_LEARNING),
 
 };
+#define MTL_STAGES_ALL_COMPUTE_ENCODER (MTL_STAGE_DISPATCH | MTL_STAGE_BLIT | MTL_STAGE_ACCELERATION_STRUCTURE)
+
+#define MTL_STAGES_ALL_RENDER_ENCODER (MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_TILE | MTL_STAGE_MESH | MTL_STAGE_OBJECTS)
 
 enum mtl_render_stages {
    MTL_RENDER_STAGE_VERTEX = (1UL << 0),
@@ -255,6 +286,51 @@ enum mtl_render_stages {
    MTL_RENDER_STAGE_TILE = (1UL << 2),
    MTL_RENDER_STAGE_OBJECT = (1UL << 3),
    MTL_RENDER_STAGE_MESH = (1UL << 4),
+};
+
+enum mtl_command_queue_error {
+   /* Indicates the absence of any problems. */
+   MTL_COMMAND_QUEUE_ERROR_NONE = 0,
+
+   /* Indicates the workload takes longer to execute than the system allows. */
+   MTL_COMMAND_QUEUE_ERROR_TIMEOUT = 1,
+
+   /* Indicates a process doesn’t have access to a GPU device. */
+   MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED = 2,
+
+   /* Indicates the GPU doesn’t have sufficient memory to execute a command
+    * buffer.
+    */
+   MTL_COMMAND_QUEUE_ERROR_OUT_OF_MEMORY = 3,
+
+   /* Indicates the physical removal of the GPU before the command buffer
+    * completed. Deprecated in macOS 27, never used for Apple GPUs.
+    */
+   /* MTL_COMMAND_QUEUE_ERROR_DEVICE_REMOVED = 4, */
+
+   /* Indicates that the system revokes GPU access because it’s responsible for
+    * too many timeouts or hangs.
+    */
+   MTL_COMMAND_QUEUE_ERROR_ACCESS_REVOKED = 5,
+
+   /* Indicates an internal problem in the Metal framework. */
+   MTL_COMMAND_QUEUE_ERROR_INTERNAL = 6,
+};
+
+enum mtl_math_mode {
+   MTL_MATH_MODE_SAFE = 0,
+   MTL_MATH_MODE_RELAXED = 1,
+   MTL_MATH_MODE_FAST = 2,
+};
+
+enum mtl_math_floating_point_functions {
+   MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST = 0,
+   MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE = 1,
+};
+
+enum mtl_language_version {
+   MTL_LANGUAGE_VERSION_4_0 = 0x40000,
+   MTL_LANGUAGE_VERSION_4_1 = 0x40001,
 };
 
 /** STRUCTURES */
@@ -319,6 +395,14 @@ struct mtl_texture_memory_copy {
    size_t buffer_2d_image_size_B;
    size_t image_slice;
    size_t image_level;
+};
+
+struct mtl_feedback_data {
+   void *user_data;
+   const char *error_message;
+   double gpu_start;
+   double gpu_end;
+   enum mtl_command_queue_error error;
 };
 
 #endif /* KK_MTL_TYPES_H */

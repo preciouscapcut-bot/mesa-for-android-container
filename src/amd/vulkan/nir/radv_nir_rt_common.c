@@ -5,14 +5,17 @@
  */
 
 #include "nir/radv_nir_rt_common.h"
-#include "bvh/bvh.h"
+#include "bvh/bvh_defines.h"
+#include "tools/radv_gamma.h"
+#include "tools/radv_rra.h"
 #include "nir_builder.h"
 #include "radv_shader.h"
 
 #include "radv_device.h"
 #include "radv_physical_device.h"
 
-static nir_def *build_node_to_addr(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *node, bool skip_type_and);
+static nir_def *build_node_to_addr(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *node,
+                                   bool skip_type_and);
 
 bool
 radv_use_bvh_stack_rtn(const struct radv_compiler_info *compiler_info)
@@ -24,8 +27,8 @@ radv_use_bvh_stack_rtn(const struct radv_compiler_info *compiler_info)
 }
 
 nir_def *
-radv_build_bvh_stack_rtn_addr(nir_builder *b, nir_def *stack_idx, const struct radv_compiler_info *compiler_info, uint32_t workgroup_size,
-                              uint32_t stack_base, uint32_t max_stack_entries)
+radv_build_bvh_stack_rtn_addr(nir_builder *b, nir_def *stack_idx, const struct radv_compiler_info *compiler_info,
+                              uint32_t workgroup_size, uint32_t stack_base, uint32_t max_stack_entries)
 {
    assert(stack_base % 4 == 0);
 
@@ -76,8 +79,8 @@ nir_sort_hit_pair(nir_builder *b, nir_variable *var_distances, nir_variable *var
 }
 
 static nir_def *
-intersect_ray_amd_software_box(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *bvh_node, nir_def *ray_tmax,
-                               nir_def *origin, nir_def *dir, nir_def *inv_dir)
+intersect_ray_amd_software_box(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *bvh_node,
+                               nir_def *ray_tmax, nir_def *origin, nir_def *dir, nir_def *inv_dir)
 {
    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
    const struct glsl_type *uvec4_type = glsl_vector_type(GLSL_TYPE_UINT, 4);
@@ -194,8 +197,8 @@ radv_build_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x, nir_de
 }
 
 static nir_def *
-intersect_ray_amd_software_tri(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *bvh_node, nir_def *ray_tmax,
-                               nir_def *origin, nir_def *dir, nir_def *inv_dir)
+intersect_ray_amd_software_tri(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *bvh_node,
+                               nir_def *ray_tmax, nir_def *origin, nir_def *dir, nir_def *inv_dir)
 {
    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
 
@@ -431,7 +434,8 @@ nir_build_vec3_mat_mult(nir_builder *b, nir_def *vec, nir_def *matrix[], bool tr
 }
 
 nir_def *
-radv_load_vertex_position(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *primitive_addr, uint32_t index)
+radv_load_vertex_position(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *primitive_addr,
+                          uint32_t index)
 {
    if (compiler_info->key.bvh8) {
       /* Assume that vertices are uncompressed. */
@@ -459,7 +463,8 @@ radv_load_vertex_position(const struct radv_compiler_info *compiler_info, nir_bu
 }
 
 void
-radv_load_wto_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr, nir_def **out)
+radv_load_wto_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr,
+                     nir_def **out)
 {
    unsigned offset = offsetof(struct radv_bvh_instance_node, wto_matrix);
    if (compiler_info->key.bvh8)
@@ -472,7 +477,8 @@ radv_load_wto_matrix(const struct radv_compiler_info *compiler_info, nir_builder
 }
 
 void
-radv_load_otw_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr, nir_def **out)
+radv_load_otw_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr,
+                     nir_def **out)
 {
    unsigned offset = offsetof(struct radv_bvh_instance_node, otw_matrix);
    if (compiler_info->key.bvh8)
@@ -516,6 +522,46 @@ radv_load_instance_id(const struct radv_compiler_info *compiler_info, nir_builde
                           nir_iadd_imm(b, instance_addr, offsetof(struct radv_bvh_instance_node, instance_id)));
 }
 
+static void
+radv_build_iteration_token(nir_builder *b, const struct radv_compiler_info *compiler_info, nir_def *node_id)
+{
+   nir_def *dst_addr =
+      radv_build_token_begin(b, compiler_info, radv_packed_token_iteration, sizeof(struct radv_packed_iteration_token));
+   if (!dst_addr)
+      return;
+
+   nir_def *dispatch_indices =
+      ac_nir_load_smem(b, 2, nir_imm_int64(b, compiler_info->rra_trace->ray_history_addr),
+                       nir_imm_int(b, offsetof(struct radv_ray_history_header, dispatch_index)), 4, 0);
+   nir_def *dispatch_index = nir_iadd(b, nir_channel(b, dispatch_indices, 0), nir_channel(b, dispatch_indices, 1));
+   nir_store_global(b, dispatch_index, dst_addr, .align_mul = 4);
+   dst_addr = nir_iadd_imm(b, dst_addr, 4);
+
+   nir_store_global(b, node_id, dst_addr, .align_mul = 4);
+
+   radv_build_token_end(b);
+}
+
+static void
+radv_build_accel_struct_token(nir_builder *b, const struct radv_compiler_info *compiler_info, nir_def *bvh_base)
+{
+   nir_def *dst_addr = radv_build_token_begin(b, compiler_info, radv_packed_token_accel_struct,
+                                              sizeof(struct radv_packed_accel_struct_token));
+   if (!dst_addr)
+      return;
+
+   nir_def *dispatch_indices =
+      ac_nir_load_smem(b, 2, nir_imm_int64(b, compiler_info->rra_trace->ray_history_addr),
+                       nir_imm_int(b, offsetof(struct radv_ray_history_header, dispatch_index)), 4, 0);
+   nir_def *dispatch_index = nir_iadd(b, nir_channel(b, dispatch_indices, 0), nir_channel(b, dispatch_indices, 1));
+   nir_store_global(b, dispatch_index, dst_addr, .align_mul = 4);
+   dst_addr = nir_iadd_imm(b, dst_addr, 4);
+
+   nir_store_global(b, build_node_to_addr(compiler_info, b, bvh_base, false), dst_addr, .align_mul = 4);
+
+   radv_build_token_end(b);
+}
+
 /* When a hit is opaque the any_hit shader is skipped for this hit and the hit
  * is assumed to be an actual hit. */
 static nir_def *
@@ -530,7 +576,8 @@ hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags, const struct radv_r
 }
 
 static nir_def *
-create_bvh_descriptor(nir_builder *b, const struct radv_compiler_info *compiler_info, struct radv_ray_flags *ray_flags)
+create_bvh_descriptor(nir_builder *b, const struct radv_compiler_info *compiler_info, struct radv_ray_flags *ray_flags,
+                      nir_def **midpoint_sort_disabled)
 {
    /* We create a BVH descriptor that covers the entire memory range. That way we can always
     * use the same descriptor, which avoids divergence when different rays hit different
@@ -550,14 +597,20 @@ create_bvh_descriptor(nir_builder *b, const struct radv_compiler_info *compiler_
       /* Enable pointer flags on GFX11+ */
       dword3 |= BITFIELD_BIT(119 - 96);
 
-      /* Instead of the default box sorting (closest point), use largest for terminate_on_first_hit rays;
-       * this makes it more likely that the ray traversal will visit fewer nodes. */
-      const uint32_t box_sort_largest = 1;
+      /* Instead of the default box sorting (closest point), use largest for terminate_on_first_hit rays and midpoint
+       * for closest hit; this makes it more likely that the ray traversal will visit fewer nodes. */
+      const uint32_t box_sort_largest = BITFIELD_BIT(53 - 32);
+      const uint32_t box_sort_midpoint = BITFIELD_BIT(54 - 32);
 
-      /* Only use largest sorting when all invocations have the same ray flags, otherwise
+      /* Only use largest/midpoint sorting when all invocations have the same ray flags, otherwise
        * fall back to the default closest point. */
+      nir_def *no_use_midpoint = nir_vote_any(b, 1, ray_flags->terminate_on_first_hit);
+      if (midpoint_sort_disabled)
+         *midpoint_sort_disabled = no_use_midpoint;
+      dword1 = nir_bcsel(b, no_use_midpoint, dword1,
+                         nir_imm_int(b, box_sort_midpoint | sort_triangles_first | box_sort_enable));
       dword1 = nir_bcsel(b, nir_vote_all(b, 1, ray_flags->terminate_on_first_hit),
-                         nir_imm_int(b, (box_sort_largest << 21) | sort_triangles_first | box_sort_enable), dword1);
+                         nir_imm_int(b, box_sort_largest | sort_triangles_first | box_sort_enable), dword1);
    }
 
    if (compiler_info->key.bvh8) {
@@ -574,8 +627,9 @@ create_bvh_descriptor(nir_builder *b, const struct radv_compiler_info *compiler_
 }
 
 static void
-insert_traversal_triangle_case(const struct radv_compiler_info *compiler_info, nir_builder *b, const struct radv_ray_traversal_args *args,
-                               const struct radv_ray_flags *ray_flags, nir_def *result, nir_def *bvh_node)
+insert_traversal_triangle_case(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                               const struct radv_ray_traversal_args *args, const struct radv_ray_flags *ray_flags,
+                               nir_def *result, nir_def *bvh_node)
 {
    if (!args->triangle_cb)
       return;
@@ -608,9 +662,11 @@ insert_traversal_triangle_case(const struct radv_compiler_info *compiler_info, n
          not_cull = nir_imm_true(b);
       }
 
-      nir_push_if(b, nir_iand(b,
+      /* The ray triangle emulation doesn't check tmin. */
+      if (compiler_info->key.emulate_rt || !args->tmin_zero)
+         not_cull = nir_iand(b, nir_flt(b, args->tmin, intersection.t), not_cull);
 
-                              nir_flt(b, args->tmin, intersection.t), not_cull));
+      nir_push_if(b, not_cull);
       {
          intersection.base.node_addr = build_node_to_addr(compiler_info, b, bvh_node, false);
          nir_def *triangle_info = nir_load_global(
@@ -700,8 +756,9 @@ insert_traversal_triangle_case_gfx12(const struct radv_compiler_info *compiler_i
 }
 
 static void
-insert_traversal_aabb_case(const struct radv_compiler_info *compiler_info, nir_builder *b, const struct radv_ray_traversal_args *args,
-                           const struct radv_ray_flags *ray_flags, nir_def *bvh_node)
+insert_traversal_aabb_case(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                           const struct radv_ray_traversal_args *args, const struct radv_ray_flags *ray_flags,
+                           nir_def *bvh_node)
 {
    if (!args->aabb_cb)
       return;
@@ -727,8 +784,9 @@ insert_traversal_aabb_case(const struct radv_compiler_info *compiler_info, nir_b
 }
 
 static void
-insert_traversal_aabb_case_gfx12(const struct radv_compiler_info *compiler_info, nir_builder *b, const struct radv_ray_traversal_args *args,
-                                 const struct radv_ray_flags *ray_flags, nir_def *result, nir_def *bvh_node)
+insert_traversal_aabb_case_gfx12(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                                 const struct radv_ray_traversal_args *args, const struct radv_ray_flags *ray_flags,
+                                 nir_def *result, nir_def *bvh_node)
 {
    if (!args->aabb_cb)
       return;
@@ -784,8 +842,8 @@ build_bvh_base(nir_builder *b, const struct radv_compiler_info *compiler_info, n
 }
 
 static void
-build_instance_exit(nir_builder *b, const struct radv_compiler_info *compiler_info, const struct radv_ray_traversal_args *args,
-                    nir_def *stack_instance_exit, nir_def *ptr_flags)
+build_instance_exit(nir_builder *b, const struct radv_compiler_info *compiler_info,
+                    const struct radv_ray_traversal_args *args, nir_def *stack_instance_exit, nir_def *ptr_flags)
 {
    nir_def *root_instance_exit = nir_iand(
       b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), RADV_BVH_INVALID_NODE),
@@ -809,17 +867,22 @@ build_instance_exit(nir_builder *b, const struct radv_compiler_info *compiler_in
       nir_store_deref(b, args->vars.origin, args->origin, 7);
       nir_store_deref(b, args->vars.dir, args->dir, 7);
       nir_store_deref(b, args->vars.inv_dir, nir_frcp(b, args->dir), 7);
+
+      if (args->write_ray_history)
+         radv_build_accel_struct_token(b, compiler_info, root_bvh_base);
    }
    nir_pop_if(b, NULL);
 }
 
 nir_def *
-radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_builder *b, const struct radv_ray_traversal_args *args)
+radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                         const struct radv_ray_traversal_args *args)
 {
    nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "incomplete");
    nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
    nir_variable *intrinsic_result = nir_local_variable_create(b->impl, glsl_uvec4_type(), "intrinsic_result");
    nir_variable *last_visited_node = nir_local_variable_create(b->impl, glsl_uint_type(), "last_visited_node");
+   nir_variable *test_tmax = nir_local_variable_create(b->impl, glsl_float_type(), "test_tmax");
 
    struct radv_ray_flags ray_flags = {
       .force_opaque = radv_test_flag(b, args, SpvRayFlagsOpaqueKHRMask, true),
@@ -836,7 +899,8 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
    nir_def *ptr_flags =
       nir_iand_imm(b, args->flags, ~(SpvRayFlagsTerminateOnFirstHitKHRMask | SpvRayFlagsSkipClosestHitShaderKHRMask));
 
-   nir_def *desc = create_bvh_descriptor(b, compiler_info, &ray_flags);
+   nir_def *midpoint_sort_disabled = nir_imm_true(b);
+   nir_def *desc = create_bvh_descriptor(b, compiler_info, &ray_flags, &midpoint_sort_disabled);
    nir_def *vec3ones = nir_imm_vec3(b, 1.0, 1.0, 1.0);
 
    nir_loop *loop = nir_push_loop(b);
@@ -858,6 +922,8 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
                              ptr_flags);
       }
 
+      nir_store_var(b, test_tmax, nir_load_deref(b, args->vars.tmax), 0x1);
+
       nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), RADV_BVH_INVALID_NODE));
       {
          /* Early exit if we never overflowed the stack, to avoid having to backtrack to
@@ -870,8 +936,8 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
             }
             nir_pop_if(b, NULL);
             build_instance_exit(
-               b, compiler_info, args, nir_ige(b, nir_load_deref(b, args->vars.top_stack), nir_load_deref(b, args->vars.stack)),
-               ptr_flags);
+               b, compiler_info, args,
+               nir_ige(b, nir_load_deref(b, args->vars.top_stack), nir_load_deref(b, args->vars.stack)), ptr_flags);
          }
 
          nir_def *overflow_cond =
@@ -896,6 +962,25 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
             }
             nir_pop_if(b, NULL);
             nir_store_deref(b, args->vars.current_node, parent, 0x1);
+
+            /* Stackless traversal can sometimes miss child nodes if the following conditions are met:
+             * - With A, B, C being children of the same node, a hit was generated in child A.
+             * - The tMax of the hit is low enough to cull child B.
+             * - The stack partially overflowed in such a way that B was popped from the stack but C
+             *   needs to be reached via stackless backtracking
+             * Upon detecting the stack overflow after testing B, a re-test of the box node with the
+             * current tMax will cull B from the intersection result. Since we cannot find any
+             * next node to traverse, we exit the node immediately, skipping over C.
+             * This is correct in closest-point sorting, since C being ordered after B means the
+             * closest point in C is further away than B (and therefore further away than tMax, since B
+             * already got culled). In midpoint sorting, it is possible that skipping over C misses
+             * valid hits.
+             *
+             * To work around this, just use the original tMax when attempting to test nodes in
+             * backtracking.
+             */
+            nir_store_var(b, test_tmax,
+                          nir_bcsel(b, midpoint_sort_disabled, nir_load_deref(b, args->vars.tmax), args->tmax), 0x1);
          }
          nir_push_else(b, NULL);
          {
@@ -919,6 +1004,9 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
       nir_pop_if(b, NULL);
 
       nir_def *bvh_node = nir_load_deref(b, args->vars.current_node);
+      if (args->write_ray_history)
+         radv_build_iteration_token(b, compiler_info, bvh_node);
+
       if (args->use_bvh_stack_rtn)
          nir_store_var(b, last_visited_node, nir_imm_int(b, RADV_BVH_STACK_TERMINAL_NODE), 0x1);
       else
@@ -933,9 +1021,9 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
       if (compiler_info->ac->has_image_bvh_intersect_ray && !compiler_info->key.emulate_rt) {
          nir_store_var(
             b, intrinsic_result,
-            nir_bvh64_intersect_ray_amd(b, 32, desc, nir_unpack_64_2x32(b, global_bvh_node),
-                                        nir_load_deref(b, args->vars.tmax), nir_load_deref(b, args->vars.origin),
-                                        nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir)),
+            nir_bvh64_intersect_ray_amd(b, 32, desc, nir_unpack_64_2x32(b, global_bvh_node), nir_load_var(b, test_tmax),
+                                        nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir),
+                                        nir_load_deref(b, args->vars.inv_dir)),
             0xf);
          has_result = true;
       }
@@ -980,19 +1068,25 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
 
                nir_store_deref(b, args->vars.top_stack, nir_load_deref(b, args->vars.stack), 1);
 
-               /* If ray flags dictate a forced opaqueness/nonopaqueness, instance flags dictating the same are
-                * meaningless.
-                */
-               uint32_t forced_opaqueness_mask = SpvRayFlagsOpaqueKHRMask | SpvRayFlagsNoOpaqueKHRMask;
-               nir_def *instance_flag_mask =
-                  nir_bcsel(b, nir_test_mask(b, ptr_flags, forced_opaqueness_mask),
-                            nir_imm_int64(b, ~((uint64_t)forced_opaqueness_mask << 54ull)), nir_imm_int64(b, ~0ull));
+               nir_def *instance_pointer = nir_trim_vector(b, instance_data, 2);
+               if (compiler_info->ac->gfx_level >= GFX11 && !compiler_info->key.emulate_rt) {
+                  /* If ray flags dictate a forced opaqueness/nonopaqueness, instance flags dictating the same are
+                   * meaningless.
+                   */
+                  uint32_t forced_opaqueness_mask = SpvRayFlagsOpaqueKHRMask | SpvRayFlagsNoOpaqueKHRMask;
+                  nir_def *instance_flag_mask =
+                     nir_bcsel(b, nir_test_mask(b, ptr_flags, forced_opaqueness_mask),
+                               nir_imm_int(b, ~(forced_opaqueness_mask << (54 - 32))), nir_imm_int(b, -1));
+                  nir_def *instance_pointer_lo = nir_channel(b, instance_pointer, 0);
+                  nir_def *instance_pointer_hi = nir_iand(b, nir_channel(b, instance_pointer, 1), instance_flag_mask);
+                  instance_pointer = nir_vec2(b, instance_pointer_lo, instance_pointer_hi);
+               }
+               instance_pointer = nir_pack_64_2x32(b, instance_pointer);
+               nir_store_deref(b, args->vars.bvh_base,
+                               build_bvh_base(b, compiler_info, instance_pointer, ptr_flags, false), 0x1);
 
-               nir_def *instance_pointer = nir_pack_64_2x32(b, nir_trim_vector(b, instance_data, 2));
-               instance_pointer = nir_iand(b, instance_pointer, instance_flag_mask);
-
-               nir_store_deref(b, args->vars.bvh_base, build_bvh_base(b, compiler_info, instance_pointer, ptr_flags, false),
-                               0x1);
+               if (args->write_ray_history)
+                  radv_build_accel_struct_token(b, compiler_info, instance_pointer);
 
                /* Push the instance root node onto the stack */
                if (args->use_bvh_stack_rtn) {
@@ -1025,8 +1119,9 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
                /* If we didn't run the intrinsic cause the hardware didn't support it,
                 * emulate ray/box intersection here */
                result = intersect_ray_amd_software_box(
-                  compiler_info, b, global_bvh_node, nir_load_deref(b, args->vars.tmax), nir_load_deref(b, args->vars.origin),
-                  nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir));
+                  compiler_info, b, global_bvh_node, nir_load_deref(b, args->vars.tmax),
+                  nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir),
+                  nir_load_deref(b, args->vars.inv_dir));
             }
 
             /* box */
@@ -1081,9 +1176,10 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
          } else {
             /* If we didn't run the intrinsic cause the hardware didn't support it,
              * emulate ray/tri intersection here */
-            result = intersect_ray_amd_software_tri(
-               compiler_info, b, global_bvh_node, nir_load_deref(b, args->vars.tmax), nir_load_deref(b, args->vars.origin),
-               nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir));
+            result =
+               intersect_ray_amd_software_tri(compiler_info, b, global_bvh_node, nir_load_deref(b, args->vars.tmax),
+                                              nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir),
+                                              nir_load_deref(b, args->vars.inv_dir));
          }
          insert_traversal_triangle_case(compiler_info, b, args, &ray_flags, result, global_bvh_node);
       }
@@ -1116,12 +1212,14 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
 }
 
 nir_def *
-radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, nir_builder *b, const struct radv_ray_traversal_args *args)
+radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                               const struct radv_ray_traversal_args *args)
 {
    nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "incomplete");
    nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
    nir_variable *intrinsic_result = nir_local_variable_create(b->impl, glsl_uvec_type(8), "intrinsic_result");
    nir_variable *last_visited_node = nir_local_variable_create(b->impl, glsl_uint_type(), "last_visited_node");
+   nir_variable *test_tmax = nir_local_variable_create(b->impl, glsl_float_type(), "test_tmax");
 
    struct radv_ray_flags ray_flags = {
       .force_opaque = radv_test_flag(b, args, SpvRayFlagsOpaqueKHRMask, true),
@@ -1135,7 +1233,8 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
       .no_skip_aabbs = radv_test_flag(b, args, SpvRayFlagsSkipAABBsKHRMask, false),
    };
 
-   nir_def *desc = create_bvh_descriptor(b, compiler_info, &ray_flags);
+   nir_def *midpoint_sort_disabled = nir_imm_true(b);
+   nir_def *desc = create_bvh_descriptor(b, compiler_info, &ray_flags, &midpoint_sort_disabled);
 
    nir_loop *loop = nir_push_loop(b);
    {
@@ -1155,6 +1254,8 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
                              nir_test_mask(b, nir_load_deref(b, args->vars.stack), RADV_BVH_STACK_FLAG_TLAS_POP), NULL);
       }
 
+      nir_store_var(b, test_tmax, nir_load_deref(b, args->vars.tmax), 0x1);
+
       nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), RADV_BVH_INVALID_NODE));
       {
          /* Early exit if we never overflowed the stack, to avoid having to backtrack to
@@ -1167,8 +1268,8 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
             }
             nir_pop_if(b, NULL);
             build_instance_exit(
-               b, compiler_info, args, nir_ige(b, nir_load_deref(b, args->vars.top_stack), nir_load_deref(b, args->vars.stack)),
-               NULL);
+               b, compiler_info, args,
+               nir_ige(b, nir_load_deref(b, args->vars.top_stack), nir_load_deref(b, args->vars.stack)), NULL);
          }
 
          nir_def *overflow_cond =
@@ -1210,6 +1311,10 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
             }
             nir_pop_if(b, NULL);
             nir_store_deref(b, args->vars.current_node, parent, 0x1);
+
+            /* See the comment about midpoint sorting and stackless traversal in the gfx10.3+ path */
+            nir_store_var(b, test_tmax,
+                          nir_bcsel(b, midpoint_sort_disabled, nir_load_deref(b, args->vars.tmax), args->tmax), 0x1);
          }
          nir_push_else(b, NULL);
          {
@@ -1233,6 +1338,8 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
       nir_pop_if(b, NULL);
 
       nir_def *bvh_node = nir_load_deref(b, args->vars.current_node);
+      if (args->write_ray_history)
+         radv_build_iteration_token(b, compiler_info, bvh_node);
 
       nir_def *prev_node = nir_load_deref(b, args->vars.previous_node);
       nir_store_deref(b, args->vars.previous_node, bvh_node, 0x1);
@@ -1245,7 +1352,7 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
 
       nir_def *result =
          nir_bvh8_intersect_ray_amd(b, 32, desc, nir_unpack_64_2x32(b, nir_load_deref(b, args->vars.bvh_base)),
-                                    nir_ishr_imm(b, args->cull_mask, 24), nir_load_deref(b, args->vars.tmax),
+                                    nir_ishr_imm(b, args->cull_mask, 24), nir_load_var(b, test_tmax),
                                     nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir), bvh_node);
       nir_store_var(b, intrinsic_result, nir_channels(b, result, 0xff), 0xff);
       nir_store_deref(b, args->vars.origin, nir_channels(b, result, 0x7 << 10), 0x7);
@@ -1261,8 +1368,7 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
                nir_store_deref(b, args->vars.iteration_instance_count, iteration_instance_count, 0x1);
             }
 
-            nir_def *next_node = nir_iand_imm(b, nir_channel(b, result, 7), 0xff);
-            nir_push_if(b, nir_ieq_imm(b, next_node, 0xff));
+            nir_push_if(b, nir_ieq_imm(b, nir_channel(b, result, 7), 0xffffffff));
             {
                nir_store_deref(b, args->vars.origin, args->origin, 7);
                nir_store_deref(b, args->vars.dir, args->dir, 7);
@@ -1283,7 +1389,10 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
                nir_store_deref(b, args->vars.sbt_offset_and_flags, nir_channel(b, result, 6), 1);
 
                nir_store_deref(b, args->vars.top_stack, nir_load_deref(b, args->vars.stack), 1);
-               nir_store_deref(b, args->vars.bvh_base, nir_pack_64_2x32(b, nir_channels(b, result, 0x3 << 2)), 1);
+               nir_def *new_bvh_base = nir_pack_64_2x32(b, nir_channels(b, result, 0x3 << 2));
+               nir_store_deref(b, args->vars.bvh_base, new_bvh_base, 1);
+               if (args->write_ray_history)
+                  radv_build_accel_struct_token(b, compiler_info, new_bvh_base);
 
                /* Push the instance root node onto the stack */
                if (args->use_bvh_stack_rtn) {
@@ -1291,12 +1400,12 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
                   for (unsigned i = 0; i < 6; ++i)
                      comps[i] = nir_channel(b, result, i);
                   comps[6] = nir_imm_int(b, RADV_BVH_STACK_SKIP_0_TO_7);
-                  comps[7] = next_node;
+                  comps[7] = nir_imm_int(b, RADV_BVH_ROOT_NODE);
                   nir_store_var(b, intrinsic_result, nir_vec(b, comps, 8), 0xff);
                } else {
-                  nir_store_deref(b, args->vars.current_node, next_node, 0x1);
+                  nir_store_deref(b, args->vars.current_node, nir_imm_int(b, RADV_BVH_ROOT_NODE), 0x1);
                }
-               nir_store_deref(b, args->vars.instance_bottom_node, next_node, 1);
+               nir_store_deref(b, args->vars.instance_bottom_node, nir_imm_int(b, RADV_BVH_ROOT_NODE), 1);
                nir_store_deref(b, args->vars.instance_top_node, bvh_node, 1);
             }
             nir_pop_if(b, NULL);
@@ -1366,8 +1475,8 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
          nir_push_else(b, NULL);
          {
             nir_push_if(b, ray_flags.no_skip_triangles);
-            insert_traversal_triangle_case_gfx12(compiler_info, b, args, &ray_flags, intrinsic_result, result, global_bvh_node,
-                                                 bvh_node);
+            insert_traversal_triangle_case_gfx12(compiler_info, b, args, &ray_flags, intrinsic_result, result,
+                                                 global_bvh_node, bvh_node);
             nir_pop_if(b, NULL);
          }
          nir_pop_if(b, NULL);

@@ -219,7 +219,7 @@ _mesa_glthread_init(struct gl_context *ctx)
       return;
 
    if (!util_queue_init(&glthread->queue, "gl", MARSHAL_MAX_BATCHES - 2,
-                        1, 0, NULL)) {
+                        1, UTIL_QUEUE_INIT_WAKE_AT_HALF_EMPTY, NULL)) {
       return;
    }
 
@@ -302,7 +302,7 @@ void _mesa_glthread_enable(struct gl_context *ctx)
    ctx->st->thread_scheduler_disabled = true;
 
    /* Update the dispatch only if the dispatch is current. */
-   if (GET_DISPATCH() == ctx->Dispatch.Current) {
+   if (_mesa_get_dispatch(ctx) == ctx->Dispatch.Current) {
        _mesa_set_dispatch(ctx, ctx->GLApi);
    }
 }
@@ -322,7 +322,7 @@ void _mesa_glthread_disable(struct gl_context *ctx)
       ctx->st->thread_scheduler_disabled = false;
 
    /* Update the dispatch only if the dispatch is current. */
-   if (GET_DISPATCH() == ctx->MarshalExec) {
+   if (_mesa_get_dispatch(ctx) == ctx->MarshalExec) {
        _mesa_set_dispatch(ctx, ctx->GLApi);
    }
 

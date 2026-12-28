@@ -24,13 +24,23 @@
 
 #include "wsi_common.h"
 
+#include "pdsc/pdsc.h"
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
 
-#if defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(VK_USE_PLATFORM_WAYLAND_KHR)
+#if defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
+    defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+    defined(VK_USE_PLATFORM_XCB_KHR) || \
+    defined(VK_USE_PLATFORM_XLIB_KHR)
 #   define PVR_USE_WSI_PLATFORM true
 #else
 #   define PVR_USE_WSI_PLATFORM false
+#endif
+
+#if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+#   define PVR_USE_WSI_PLATFORM_DISPLAY true
+#else
+#   define PVR_USE_WSI_PLATFORM_DISPLAY false
 #endif
 
 struct pvr_instance;
@@ -59,6 +69,7 @@ struct pvr_physical_device {
 
    VkPhysicalDeviceMemoryProperties memory;
 
+   enum pdsc_feature pdsc_features;
    struct wsi_device wsi_device;
 
    pco_ctx *pco_ctx;

@@ -39,7 +39,7 @@ write_3DSTATE_CONSTANT_ALL(global void *dst_ptr,
                            global void *push_data_addr,
                            global struct anv_dgc_push_stage_state *stage_state,
                            global struct anv_dgc_gfx_state *state,
-                           uint32_t stage_enabled)
+                           enum anv_dgc_stage stage)
 {
    uint32_t n_slots = stage_state->legacy.n_slots;
    struct GENX(3DSTATE_CONSTANT_ALL) v = {
@@ -47,7 +47,7 @@ write_3DSTATE_CONSTANT_ALL(global void *dst_ptr,
       .DWordLength        = GENX(3DSTATE_CONSTANT_ALL_length) -
                             GENX(3DSTATE_CONSTANT_ALL_length_bias) +
                             n_slots * GENX(3DSTATE_CONSTANT_ALL_DATA_length),
-      .ShaderUpdateEnable = stage_enabled,
+      .ShaderUpdateEnable = BITFIELD_BIT(stage),
       .MOCS               = state->layout.push_constants.mocs,
       .PointerBufferMask  = (1u << n_slots) - 1,
    };
@@ -58,18 +58,33 @@ write_3DSTATE_CONSTANT_ALL(global void *dst_ptr,
    for (uint32_t i = 0; i < n_slots; i++) {
       struct anv_dgc_push_stage_slot slot = stage_state->legacy.slots[i];
 
-      if (slot.type == ANV_DGC_PUSH_SLOT_TYPE_PUSH_CONSTANTS) {
+      switch (slot.set) {
+      case ANV_DESCRIPTOR_SET_PUSH_CONSTANTS: {
          struct GENX(3DSTATE_CONSTANT_ALL_DATA) vd = {
             .ConstantBufferReadLength = slot.push_data_size / 32,
             .PointerToConstantBuffer  = (uint64_t) push_data_addr + slot.push_data_offset,
          };
          GENX(3DSTATE_CONSTANT_ALL_DATA_pack)(dst_ptr, &vd);
-      } else {
+         break;
+      }
+
+      case ANV_DESCRIPTOR_SET_PUSH_POINTER: {
          struct GENX(3DSTATE_CONSTANT_ALL_DATA) vd = {
             .ConstantBufferReadLength = slot.push_data_size / 32,
-            .PointerToConstantBuffer  = state->push_constants.addresses[i],
+            .PointerToConstantBuffer  = ((global uint64_t *)push_data_addr)[slot.push_data_index / 8],
          };
          GENX(3DSTATE_CONSTANT_ALL_DATA_pack)(dst_ptr, &vd);
+         break;
+      }
+
+      default: {
+         struct GENX(3DSTATE_CONSTANT_ALL_DATA) vd = {
+            .ConstantBufferReadLength = slot.push_data_size / 32,
+            .PointerToConstantBuffer  = state->push_constants.stages[stage].addresses[i],
+         };
+         GENX(3DSTATE_CONSTANT_ALL_DATA_pack)(dst_ptr, &vd);
+         break;
+      }
       }
 
       dst_ptr += GENX(3DSTATE_CONSTANT_ALL_DATA_length) * 4;
@@ -84,9 +99,12 @@ pc_slot_address(global struct anv_dgc_push_stage_slot *slot,
                 global uint64_t *slot_address,
                 global void *push_data_addr)
 {
-   if (slot->type == ANV_DGC_PUSH_SLOT_TYPE_PUSH_CONSTANTS) {
+   switch (slot->set) {
+   case ANV_DESCRIPTOR_SET_PUSH_CONSTANTS:
       return (uint64_t) push_data_addr + slot->push_data_offset;
-   } else {
+   case ANV_DESCRIPTOR_SET_PUSH_POINTER:
+      return ((global uint64_t *)push_data_addr)[slot->push_data_index / 8] + slot->push_data_offset;
+   default:
       return *slot_address;
    }
 }
@@ -96,19 +114,17 @@ write_3DSTATE_CONSTANT_XS(global void *dst_ptr,
                           global void *push_data_addr,
                           global struct anv_dgc_push_stage_state *stage_state,
                           global struct anv_dgc_gfx_state *state,
-                          uint32_t stage_enabled)
+                          enum anv_dgc_stage stage)
 {
    uint32_t opcode;
-   if (stage_enabled & BITFIELD_BIT(ANV_DGC_STAGE_VERTEX))
-      opcode = 21;
-   else if (stage_enabled & BITFIELD_BIT(ANV_DGC_STAGE_TESS_CTRL))
-      opcode = 25;
-   else if (stage_enabled & BITFIELD_BIT(ANV_DGC_STAGE_TESS_EVAL))
-      opcode = 26;
-   else if (stage_enabled & BITFIELD_BIT(ANV_DGC_STAGE_GEOMETRY))
-      opcode = 22;
-   else
-      opcode = 23;
+   switch (stage) {
+   case ANV_DGC_STAGE_VERTEX:    opcode = 21; break;
+   case ANV_DGC_STAGE_TESS_CTRL: opcode = 25; break;
+   case ANV_DGC_STAGE_TESS_EVAL: opcode = 26; break;
+   case ANV_DGC_STAGE_GEOMETRY:  opcode = 22; break;
+   case ANV_DGC_STAGE_FRAGMENT:  opcode = 23; break;
+   default:                      opcode = 0;  break;
+   }
 
    struct GENX(3DSTATE_CONSTANT_VS) v = {
       GENX(3DSTATE_CONSTANT_VS_header),
@@ -116,16 +132,16 @@ write_3DSTATE_CONSTANT_XS(global void *dst_ptr,
       .ConstantBody = {
          .Buffer = {
             pc_slot_address(&stage_state->legacy.slots[0],
-                            &state->push_constants.addresses[0],
+                            &state->push_constants.stages[stage].addresses[0],
                             push_data_addr),
             pc_slot_address(&stage_state->legacy.slots[1],
-                            &state->push_constants.addresses[1],
+                            &state->push_constants.stages[stage].addresses[1],
                             push_data_addr),
             pc_slot_address(&stage_state->legacy.slots[2],
-                            &state->push_constants.addresses[2],
+                            &state->push_constants.stages[stage].addresses[2],
                             push_data_addr),
             pc_slot_address(&stage_state->legacy.slots[3],
-                            &state->push_constants.addresses[3],
+                            &state->push_constants.stages[stage].addresses[3],
                             push_data_addr),
          },
          .ReadLength = {
@@ -197,19 +213,19 @@ write_cs_drv_push_constant_data(global struct anv_push_constants *push_data_ptr,
 
 #if GFX_VERx10 >= 125
    /* On Gfx12.5+ we always have the entire push constant space, so it's fine to copy */
-   push_data_ptr->cs.num_workgroups[0] = info->x;
-   push_data_ptr->cs.num_workgroups[1] = info->y;
-   push_data_ptr->cs.num_workgroups[2] = info->z;
+   push_data_ptr->drv_data.cs.num_workgroups[0] = info->x;
+   push_data_ptr->drv_data.cs.num_workgroups[1] = info->y;
+   push_data_ptr->drv_data.cs.num_workgroups[2] = info->z;
 #else
    /* Prior to Gfx12.5, the push constant data has to be aligned to 64B and
     * the beginning is based off the first location the shader needs. So if
     * the read location is does not include the workgroup, don't write it, we
     * would be overwriting some other data in the generated commands/data.
     */
-   if (offset <= offsetof(struct anv_push_constants, cs.num_workgroups[0])) {
-      push_data_ptr->cs.num_workgroups[0] = info->x;
-      push_data_ptr->cs.num_workgroups[1] = info->y;
-      push_data_ptr->cs.num_workgroups[2] = info->z;
+   if (offset <= offsetof(struct anv_push_constants, drv_data.cs.num_workgroups[0])) {
+      push_data_ptr->drv_data.cs.num_workgroups[0] = info->x;
+      push_data_ptr->drv_data.cs.num_workgroups[1] = info->y;
+      push_data_ptr->drv_data.cs.num_workgroups[2] = info->z;
    }
 #endif
 }
@@ -249,14 +265,12 @@ write_gfx_push_constant_commands(global void *push_cmd_ptr,
       cmd_offset += write_3DSTATE_CONSTANT_ALL(push_cmd_ptr + cmd_offset,
                                                push_data_ptr,
                                                stage_state,
-                                               state,
-                                               BITFIELD_BIT(s));
+                                               state, s);
 #else
       cmd_offset += write_3DSTATE_CONSTANT_XS(push_cmd_ptr + cmd_offset,
                                               push_data_ptr,
                                               stage_state,
-                                               state,
-                                              BITFIELD_BIT(s));
+                                              state, s);
 #endif
 
       push_stages &= ~BITFIELD_BIT(s);
@@ -590,6 +604,30 @@ genX(libanv_preprocess_gfx_generate)(global void *cmd_base,
    }
 }
 
+void
+genX(libanv_postprocess_gfx_generate)(global void *data_base,
+                                      uint32_t data_stride,
+                                      global uint32_t *seq_count,
+                                      uint32_t max_seq_count,
+                                      uint32_t data_prolog_size,
+                                      uint32_t fs_color_offset,
+                                      uint32_t fs_color_map,
+                                      uint32_t seq_idx)
+{
+   uint32_t max_count = seq_count != 0 ? min(*seq_count, max_seq_count) : max_seq_count;
+
+   if (seq_idx >= max_count)
+      return;
+
+   /* There is an assumption here that there is only push constant data in the
+    * data part of the preprocess data.
+    */
+   global struct anv_push_constants *push_data_ptr =
+      get_ptr(data_base, data_stride, data_prolog_size, seq_idx);
+   push_data_ptr->drv_data.gfx.fs_color_offset = fs_color_offset;
+   push_data_ptr->drv_data.gfx.fs_color_map = fs_color_map;
+}
+
 #if GFX_VERx10 >= 125
 static void
 emit_dispatch_commands(global void *cmd_base,
@@ -607,28 +645,63 @@ emit_dispatch_commands(global void *cmd_base,
 
    uint64_t pc_addr = (uint64_t)push_data_ptr + descriptor->push_data_offset;
 
-   struct GENX(COMPUTE_WALKER) v = {
-      .PredicateEnable = (flags & ANV_GENERATED_FLAG_PREDICATED) != 0,
-      .body = {
-         .ThreadGroupIDXDimension = info->x,
-         .ThreadGroupIDYDimension = info->y,
-         .ThreadGroupIDZDimension = info->z,
-         .ExecutionMask           = descriptor->right_mask,
-         .InlineData              = {
-            descriptor->gfx125.inline_dwords[0] == ANV_INLINE_DWORD_PUSH_ADDRESS_LDW ?
-            pc_addr & 0xffffffff : ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[0]],
-            descriptor->gfx125.inline_dwords[0] == ANV_INLINE_DWORD_PUSH_ADDRESS_LDW ?
-            pc_addr >> 32 : ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[1]],
-            ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[2]],
-            ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[3]],
-            ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[4]],
-            ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[5]],
-            ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[6]],
-            ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[7]],
+   if (GFX_VER >= 35 && (flags & ANV_GENERATED_FLAG_EFFICIENT_64B)) {
+#if GFX_VER >= 35
+      struct GENX(COMPUTE_WALKER_2) v = {
+         .PredicateEnable = (flags & ANV_GENERATED_FLAG_PREDICATED) != 0,
+         .body = {
+            .ThreadGroupIDXDimension = info->x,
+            .ThreadGroupIDYDimension = info->y,
+            .ThreadGroupIDZDimension = info->z,
+            .ExecutionMask           = descriptor->right_mask,
+            .InlineData              = {
+               descriptor->gfx350.inline_dwords[0] == ANV_INLINE_DWORD_PUSH_ADDRESS_LDW ?
+               pc_addr & 0xffffffff : ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[0]],
+               descriptor->gfx350.inline_dwords[0] == ANV_INLINE_DWORD_PUSH_ADDRESS_LDW ?
+               pc_addr >> 32 : ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[1]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[2]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[3]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[4]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[5]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[6]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[7]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[8]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[9]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[10]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[11]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[12]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[13]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[14]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx350.inline_dwords[15]],
+            },
          },
-      },
-   };
-   GENX(COMPUTE_WALKER_repack)(cmd_ptr, descriptor->gfx125.compute_walker, &v);
+      };
+      GENX(COMPUTE_WALKER_2_repack)(cmd_ptr, descriptor->gfx350.compute_walker_2, &v);
+#endif
+   } else {
+      struct GENX(COMPUTE_WALKER) v = {
+         .PredicateEnable = (flags & ANV_GENERATED_FLAG_PREDICATED) != 0,
+         .body = {
+            .ThreadGroupIDXDimension = info->x,
+            .ThreadGroupIDYDimension = info->y,
+            .ThreadGroupIDZDimension = info->z,
+            .ExecutionMask           = descriptor->right_mask,
+            .InlineData              = {
+               descriptor->gfx125.inline_dwords[0] == ANV_INLINE_DWORD_PUSH_ADDRESS_LDW ?
+               pc_addr & 0xffffffff : ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[0]],
+               descriptor->gfx125.inline_dwords[0] == ANV_INLINE_DWORD_PUSH_ADDRESS_LDW ?
+               pc_addr >> 32 : ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[1]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[2]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[3]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[4]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[5]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[6]],
+               ((global uint32_t *)push_data_ptr)[descriptor->gfx125.inline_dwords[7]],
+            },
+         },
+      };
+      GENX(COMPUTE_WALKER_repack)(cmd_ptr, descriptor->gfx125.compute_walker, &v);
+   }
 }
 #else
 static void
@@ -859,7 +932,6 @@ genX(libanv_postprocess_cs_generate)(global void *cmd_base,
 #endif
 }
 
-#if GFX_VERx10 >= 125
 static uint3
 calc_local_trace_size(uint3 global_size)
 {
@@ -908,6 +980,7 @@ genX(libanv_preprocess_rt_generate)(global void *cmd_base,
                                     uint32_t flags,
                                     uint32_t seq_idx)
 {
+#if GFX_VERx10 >= 125
    uint32_t max_count = seq_count != 0 ? min(*seq_count, max_seq_count) : max_seq_count;
 
    if (seq_idx == 0) {
@@ -1004,7 +1077,7 @@ genX(libanv_preprocess_rt_generate)(global void *cmd_base,
       },
    };
    GENX(COMPUTE_WALKER_repack)(cmd_ptr, compute_walker_template, &v);
-}
 #endif /* GFX_VERx10 >= 125 */
+}
 
 #endif /* GFX_VER >= 9 */

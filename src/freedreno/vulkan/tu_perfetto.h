@@ -14,6 +14,9 @@
 #include "c11/threads.h"
 #include "vulkan/vulkan_core.h"
 
+#include "tu_common.h"
+#include "tu_tile_config.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -135,11 +138,16 @@ struct tu_perfetto_state {
 
    uint64_t gpu_max_timestamp;
    uint64_t gpu_timestamp_offset;
+
+   struct tu_perfetto_clocks kgsl_clocks;
 };
 
 void tu_perfetto_init(void);
 void tu_perfetto_init_state(struct tu_perfetto_state *state);
 void tu_perfetto_destroy_state(struct tu_perfetto_state *state);
+
+void
+tu_perfetto_emit_clock_sync(const struct tu_perfetto_clocks *clocks);
 
 uint64_t
 tu_perfetto_begin_submit();
@@ -167,7 +175,6 @@ void
 tu_perfetto_refresh_debug_utils_object_name(
    struct tu_device *dev,
    const struct vk_object_base *object);
-
 #ifdef __cplusplus
 }
 #endif

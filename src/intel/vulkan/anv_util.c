@@ -27,6 +27,8 @@
 #include <string.h>
 #include <errno.h>
 #include <assert.h>
+#include "util/os_file.h"
+#include "util/os_time.h"
 #include "util/u_printf.h"
 #include <sys/stat.h>
 
@@ -35,6 +37,7 @@
 #include "vk_enum_to_str.h"
 
 #include "compiler/brw/brw_nir_rt.h"
+#include "compiler/jay/jay.h"
 #include "shaders/float64_spv.h"
 
 #ifdef NO_REGEX
@@ -44,6 +47,7 @@ typedef int regex_t;
 #define REG_NOMATCH 1
 static inline int regcomp(regex_t *r, const char *s, int f) { return 0; }
 static inline int regexec(regex_t *r, const char *s, int n, void *p, int f) { return REG_NOMATCH; }
+static inline size_t regerror(int e, const regex_t *r, char *b, size_t s) { return 0; }
 static inline void regfree(regex_t* r) {}
 #else
 #include <regex.h>
@@ -244,6 +248,7 @@ anv_device_print_init(struct anv_device *device)
    if (result != VK_SUCCESS)
       return result;
 
+   device->vk.debug_output = stderr;
    u_printf_init(&device->printf, bo, (uint32_t*)bo->map);
    return VK_SUCCESS;
 }
@@ -261,12 +266,12 @@ create_directory(const char *dir, const char *sub_dir)
    char full_path[PATH_MAX];
    snprintf(full_path, sizeof(full_path), "%s/%s", dir, sub_dir);
 
-   if (mkdir(dir, 0777) == -1 && errno != EEXIST) {
+   if (os_mkdir(dir, 0777) == -1 && errno != EEXIST) {
       perror("Error creating directory");
       return;
    }
 
-   if (mkdir(full_path, 0777) == -1 && errno != EEXIST) {
+   if (os_mkdir(full_path, 0777) == -1 && errno != EEXIST) {
       perror("Error creating sub directory");
       return;
    }
@@ -379,9 +384,33 @@ void anv_wait_for_attach() {
       if (wait_for_attach) {
          fprintf(stderr, "Sleeping 30 seconds for debugger attach...\n");
          fprintf(stderr, "PID for debugger: %d\n", getpid());
-         sleep(30);
+         os_time_sleep(30 * 1000 * 1000);
       }
    }
+}
+
+static debug_archiver *
+anv_rt_debug_archiver_open(void *mem_ctx,
+                            const struct nir_shader *nir,
+                            const void *key,
+                            unsigned key_size)
+{
+   if (!INTEL_DEBUG(DEBUG_MDA))
+      return NULL;
+
+   uint8_t blake3[BLAKE3_KEY_LEN];
+   _mesa_blake3_compute(key, key_size, blake3);
+   char name[BLAKE3_HEX_LEN + 16] = {};
+   _mesa_blake3_format(name, blake3);
+   memcpy(&name[BLAKE3_HEX_LEN - 1], ".init_rt_shaders", 16);
+
+   debug_archiver *archiver = debug_archiver_open(mem_ctx, name,
+                                                  "init_rt_shaders");
+   debug_archiver_set_prefix(
+      archiver,
+      _mesa_shader_stage_to_abbrev(nir->info.stage));
+
+   return archiver;
 }
 
 VkResult
@@ -399,7 +428,9 @@ anv_device_init_rt_shaders(struct anv_device *device)
       struct brw_cs_prog_key key;
    } trampoline_key = {
       .name = "rt-trampoline",
+      .key.base.use_efficient_64bit = device->physical->uses_efficient_64bit,
    };
+
    device->rt_trampoline =
       anv_device_search_for_kernel(device, device->internal_cache,
                                    &trampoline_key, sizeof(trampoline_key),
@@ -408,36 +439,58 @@ anv_device_init_rt_shaders(struct anv_device *device)
 
       void *tmp_ctx = ralloc_context(NULL);
       nir_shader *trampoline_nir =
-         brw_nir_create_raygen_trampoline(device->physical->compiler, tmp_ctx);
+         brw_nir_create_raygen_trampoline(device->physical->compiler,
+                                          &trampoline_key.key, tmp_ctx);
 
       unsigned require_size = device->info->ver >= 20 ? 16 : 8;
       trampoline_nir->info.api_subgroup_size = require_size;
       trampoline_nir->info.max_subgroup_size = require_size;
       trampoline_nir->info.min_subgroup_size = require_size;
 
-      struct brw_cs_prog_data trampoline_prog_data = {
-         .uses_btd_stack_ids = true,
-      };
-      struct brw_compile_cs_params params = {
-         .base = {
+      debug_archiver *debug_archiver =
+         anv_rt_debug_archiver_open(tmp_ctx, trampoline_nir,
+                                    &trampoline_key, sizeof(trampoline_key));
+
+      char *error_str = NULL;
+      const intel_shader_bin *bin;
+      if (intel_use_jay(device->info, trampoline_nir)) {
+         struct jay_compile_params params = {
+            .mem_ctx = tmp_ctx,
+            .nir = trampoline_nir,
+            .key = (union brw_any_prog_key *)&trampoline_key.key,
+            .cs.uses_btd_stack_ids = true,
+            .archiver = debug_archiver,
+            .error_str = &error_str,
+         };
+         bin = jay_compile(device->info, &params);
+      } else {
+         struct brw_compile_params params = {
+            .mem_ctx = tmp_ctx,
             .nir = trampoline_nir,
             .key = &trampoline_key.key.base,
-            .prog_data = (struct brw_stage_prog_data *)&trampoline_prog_data,
             .log_data = device,
-            .mem_ctx = tmp_ctx,
-         },
-      };
-      const unsigned *tramp_data =
-         brw_compile(device->physical->compiler, &params.base);
+            .cs.uses_btd_stack_ids = true,
+            .archiver = debug_archiver,
+         };
+
+         bin = brw_compile(device->physical->compiler, &params);
+         error_str = params.error_str;
+      }
+
+      if (!bin) {
+         VkResult result =
+            vk_errorf(device, VK_ERROR_UNKNOWN, "%s",
+                      error_str ?: "Shader compilation failed");
+         debug_archiver_close(debug_archiver);
+         ralloc_free(tmp_ctx);
+         return result;
+      }
 
       struct anv_shader_upload_params upload_params = {
          .stage               = MESA_SHADER_COMPUTE,
          .key_data            = &trampoline_key,
          .key_size            = sizeof(trampoline_key),
-         .kernel_data         = tramp_data,
-         .kernel_size         = trampoline_prog_data.base.program_size,
-         .prog_data           = &trampoline_prog_data.base,
-         .prog_data_size      = sizeof(trampoline_prog_data),
+         .bin                 = bin,
          .bind_map            = &empty_bind_map,
          .push_desc_info      = &empty_push_desc_info,
       };
@@ -446,6 +499,7 @@ anv_device_init_rt_shaders(struct anv_device *device)
          anv_device_upload_kernel(device, device->internal_cache,
                                   &upload_params);
 
+      debug_archiver_close(debug_archiver);
       ralloc_free(tmp_ctx);
 
       if (device->rt_trampoline == NULL)
@@ -470,32 +524,54 @@ anv_device_init_rt_shaders(struct anv_device *device)
    if (device->rt_trivial_return == NULL) {
       void *tmp_ctx = ralloc_context(NULL);
       nir_shader *trivial_return_nir =
-         brw_nir_create_trivial_return_shader(device->physical->compiler, tmp_ctx);
+         brw_nir_create_trivial_return_shader(device->physical->compiler,
+                                              &return_key.key, tmp_ctx);
+
+      debug_archiver *debug_archiver =
+         anv_rt_debug_archiver_open(tmp_ctx, trivial_return_nir,
+                                    &return_key, sizeof(return_key));
 
       NIR_PASS(_, trivial_return_nir, brw_nir_lower_rt_intrinsics,
                  &return_key.key.base, device->info);
 
-      struct brw_bs_prog_data return_prog_data = { 0, };
-      struct brw_compile_bs_params params = {
-         .base = {
+      char *error_str = NULL;
+      const intel_shader_bin *bin;
+      if (intel_use_jay(device->info, trivial_return_nir)) {
+         struct jay_compile_params params = {
+            .mem_ctx = tmp_ctx,
+            .nir = trivial_return_nir,
+            .key = (union brw_any_prog_key *)&return_key.key,
+            .archiver = debug_archiver,
+            .error_str = &error_str,
+         };
+         bin = jay_compile(device->info, &params);
+      } else {
+         struct brw_compile_params params = {
+            .mem_ctx = tmp_ctx,
             .nir = trivial_return_nir,
             .key = &return_key.key.base,
-            .prog_data = (struct brw_stage_prog_data *)&return_prog_data,
             .log_data = device,
-            .mem_ctx = tmp_ctx,
-         },
-      };
-      const unsigned *return_data =
-         brw_compile(device->physical->compiler, &params.base);
+            .archiver = debug_archiver,
+         };
+
+         bin = brw_compile(device->physical->compiler, &params);
+         error_str = params.error_str;
+      }
+
+      if (!bin) {
+         VkResult result =
+            vk_errorf(device, VK_ERROR_UNKNOWN, "%s",
+                      error_str ?: "Shader compilation failed");
+         debug_archiver_close(debug_archiver);
+         ralloc_free(tmp_ctx);
+         return result;
+      }
 
       struct anv_shader_upload_params upload_params = {
          .stage               = MESA_SHADER_CALLABLE,
          .key_data            = &return_key,
          .key_size            = sizeof(return_key),
-         .kernel_data         = return_data,
-         .kernel_size         = return_prog_data.base.program_size,
-         .prog_data           = &return_prog_data.base,
-         .prog_data_size      = sizeof(return_prog_data),
+         .bin                 = bin,
          .bind_map            = &empty_bind_map,
          .push_desc_info      = &empty_push_desc_info,
       };
@@ -504,6 +580,7 @@ anv_device_init_rt_shaders(struct anv_device *device)
          anv_device_upload_kernel(device, device->internal_cache,
                                   &upload_params);
 
+      debug_archiver_close(debug_archiver);
       ralloc_free(tmp_ctx);
 
       if (device->rt_trivial_return == NULL)
@@ -528,32 +605,52 @@ anv_device_init_rt_shaders(struct anv_device *device)
    if (device->rt_null_ahs == NULL) {
       void *tmp_ctx = ralloc_context(NULL);
       nir_shader *null_ahs_nir =
-         brw_nir_create_null_ahs_shader(device->physical->compiler, tmp_ctx);
+         brw_nir_create_null_ahs_shader(device->physical->compiler,
+                                        &null_return_key.key, tmp_ctx);
 
+      debug_archiver *debug_archiver =
+         anv_rt_debug_archiver_open(tmp_ctx, null_ahs_nir,
+                                    &null_return_key, sizeof(null_return_key));
       NIR_PASS(_, null_ahs_nir, brw_nir_lower_rt_intrinsics,
                  &null_return_key.key.base, device->info);
 
-      struct brw_bs_prog_data return_prog_data = { 0, };
-      struct brw_compile_bs_params params = {
-         .base = {
+      char *error_str = NULL;
+      const intel_shader_bin *bin;
+      if (intel_use_jay(device->info, null_ahs_nir)) {
+         struct jay_compile_params params = {
+            .mem_ctx = tmp_ctx,
+            .nir = null_ahs_nir,
+            .key = (union brw_any_prog_key *)&null_return_key.key,
+            .archiver = debug_archiver,
+            .error_str = &error_str,
+         };
+         bin = jay_compile(device->info, &params);
+      } else {
+         struct brw_compile_params params = {
+            .mem_ctx = tmp_ctx,
             .nir = null_ahs_nir,
             .key = &null_return_key.key.base,
-            .prog_data = (struct brw_stage_prog_data *)&return_prog_data,
             .log_data = device,
-            .mem_ctx = tmp_ctx,
-         },
-      };
-      const unsigned *return_data =
-         brw_compile(device->physical->compiler, &params.base);
+            .archiver = debug_archiver,
+         };
+         bin = brw_compile(device->physical->compiler, &params);
+         error_str = params.error_str;
+      }
+
+      if (!bin) {
+         VkResult result =
+            vk_errorf(device, VK_ERROR_UNKNOWN, "%s",
+                      error_str ?: "Shader compilation failed");
+         debug_archiver_close(debug_archiver);
+         ralloc_free(tmp_ctx);
+         return result;
+      }
 
       struct anv_shader_upload_params upload_params = {
          .stage               = MESA_SHADER_CALLABLE,
          .key_data            = &null_return_key,
          .key_size            = sizeof(null_return_key),
-         .kernel_data         = return_data,
-         .kernel_size         = return_prog_data.base.program_size,
-         .prog_data           = &return_prog_data.base,
-         .prog_data_size      = sizeof(return_prog_data),
+         .bin                 = bin,
          .bind_map            = &empty_bind_map,
          .push_desc_info      = &empty_push_desc_info,
       };
@@ -562,6 +659,7 @@ anv_device_init_rt_shaders(struct anv_device *device)
          anv_device_upload_kernel(device, device->internal_cache,
                                   &upload_params);
 
+      debug_archiver_close(debug_archiver);
       ralloc_free(tmp_ctx);
 
       if (device->rt_null_ahs == NULL)
@@ -643,7 +741,6 @@ anv_cmd_buffer_dump_commands(struct anv_cmd_buffer *cmd_buffer,
       .device               = device,
       .cmd_buffer           = cmd_buffer,
       .dynamic_state_stream = &cmd_buffer->dynamic_state_stream,
-      .general_state_stream = &cmd_buffer->general_state_stream,
       .batch                = &cmd_buffer->batch,
       .kernel               = generate_kernel,
    };

@@ -11,6 +11,7 @@ import subprocess
 ALIASES = {
     "amd": "gfx1201",
     "asahi": "m1",
+    "etnaviv": "gc2000-r5108",
     "freedreno": "a750",
     "intel": "lnl",
     "lima": "lima-mali450",
@@ -23,6 +24,9 @@ ALIASES = {
     "a6xx": "a660",
     "a7xx": "a750",
 
+    "gc2000": "gc2000-r5108",
+    "gc3000": "gc3000-r5450",
+
     "lima-mali450": "mali450",
     "panfrost-t860": "t860",
     "panfrost-g52": "g52",
@@ -33,43 +37,54 @@ ALIASES = {
 }
 
 TARGETS = {
+    "tahiti": ["amd", "TAHITI"],
+    "pitcairn": ["amd", "PITCAIRN"],
+    "bonaire": ["amd", "BONAIRE"],
+    "hawaii": ["amd", "HAWAII"],
+    "polaris10": ["amd", "POLARIS10"],
+    "polaris12": ["amd", "POLARIS12"],
     "stoney": ["amd", "STONEY"],
-    "raven": ["amd", "RAVEN2"],
+    "vega10": ["amd", "VEGA10"],
+    "raven": ["amd", "RAVEN"],
+    "raven2": ["amd", "RAVEN2"],
+    "renoir": ["amd", "RENOIR"],
     "cezanne": ["amd", "RENOIR"],
-    "mendocino": ["amd", "RAPHAEL_MENDOCINO"],
-    "vangogh": ["amd", "VANGOGH"],
+    "vega20": ["amd", "VEGA20"],
+    "navi10": ["amd", "NAVI10"],
     "navi21": ["amd", "NAVI21"],
+    "vangogh": ["amd", "VANGOGH"],
+    "rembrandt": ["amd", "REMBRANDT"],
+    "mendocino": ["amd", "RAPHAEL_MENDOCINO"],
     "navi31": ["amd", "NAVI31"],
+    "navi33": ["amd", "NAVI33"],
+    "phoenix": ["amd", "PHOENIX"],
+    "strix1": ["amd", "STRIX1"],
     "gfx1201": ["amd", "GFX1201"],
 
     "m1": ["asahi", None],
 
-    "a306": ["freedreno", "307"],
-    "a530": ["freedreno", "530"],
-    "a618": ["freedreno", "618"],
-    "a660": ["freedreno", "660"],
-    "a750": ["freedreno", "750"],
-
-    "skl": ["intel", "skl"],
-    "apl": ["intel", "apl"],
-    "glk": ["intel", "glk"],
-    "kbl": ["intel", "kbl"],
-    "jsl": ["intel", "jsl"],
-    "tgl": ["intel", "tgl"],
-    "adl": ["intel", "adl"],
-    "rpl": ["intel", "rpl"],
-    "lnl": ["intel", "lnl"],
-    "ptl": ["intel", "ptl"],
+    "gc2000-r5108": ["etnaviv", "2000:5108"],
+    "gc3000-r5450": ["etnaviv", "3000:5450"],
+    "gc7000-r6204": ["etnaviv", "7000:6204:70003:11"],
+    "gc7000-r6214": ["etnaviv", "7000:6214:70002:30"],
 
     "mali450": ["lima", None],
 
     "turing": ["nouveau", "160"],
 
+    "t720": ["panfrost", "720"],
     "t860": ["panfrost", "860"],
     "g52": ["panfrost", "7212"],
     "g57": ["panfrost", "9093"],
     "g72": ["panfrost", "6221"],
     "g610": ["panfrost", "a867"],
+    "g310v1": ["panfrost", "ac04:0"],
+    "g310v2": ["panfrost", "ac04:1"],
+    "g310v3": ["panfrost", "ac04:2"],
+    "g310v4": ["panfrost", "ac04:3"],
+    "g310v5": ["panfrost", "ac04:4"],
+    "g720": ["panfrost", "c800:4"],
+    "g725": ["panfrost", "d800:4"],
     "g925": ["panfrost", "d830:4"],
 
     "rpi4": ["v3d", "42"],
@@ -79,9 +94,37 @@ TARGETS = {
 
 }
 
+INTEL_TARGETS = [
+   "lpt", "brw", "g4x", "ilk", "snb", "ivb", "hsw", "byt", "bdw", "chv", "skl",
+   "bxt", "kbl", "aml", "glk", "cfl", "whl", "cml", "icl", "ehl", "jsl", "tgl",
+   "rkl", "dg1", "adl", "sg1", "rpl", "dg2", "mtl", "arl", "lnl", "bmg", "ptl",
+   "nvl-u", "nvl"
+]
+
+for target in INTEL_TARGETS:
+    assert(target not in TARGETS)
+    TARGETS[target] = ["intel", target]
+
+def freedreno_targets():
+    build = os.environ.get('DRM_SHIM_PATH')
+    if build is None:
+        return
+
+    sys.path.insert(0, os.path.join(build, 'src/freedreno/drm-shim'))
+    try:
+        import freedreno_shim_targets
+    except ModuleNotFoundError:
+        return
+
+    for target, gpu_id in freedreno_shim_targets.TARGETS.items():
+        TARGETS[target] = ["freedreno", gpu_id]
+
+freedreno_targets()
+
 LD_PRELOAD = {
     "amd": "src/amd/drm-shim/libamdgpu_noop_drm_shim.so",
     "asahi": "src/asahi/drm-shim/libasahi_noop_drm_shim.so",
+    "etnaviv": "src/etnaviv/drm-shim/libetnaviv_noop_drm_shim.so",
     "freedreno": "src/freedreno/drm-shim/libfreedreno_noop_drm_shim.so",
     "intel": "src/intel/tools/libintel_noop_drm_shim.so",
     "nouveau": "src/nouveau/drm-shim/libnouveau_noop_drm_shim.so",
@@ -92,6 +135,7 @@ LD_PRELOAD = {
 
 SHIM_VAR = {
     "amd": "AMDGPU_GPU_ID",
+    "etnaviv": "ETNA_SHIM_GPU",
     "freedreno": "FD_GPU_ID",
     "intel": "INTEL_STUB_GPU_PLATFORM",
     "nouveau": "NOUVEAU_CHIPSET",
@@ -102,6 +146,7 @@ SHIM_VAR = {
 DISASM = {
     "amd": [("AMD_DEBUG", "vs,ps,gs,tcs,tes,cs,ts,ms,nir,aco,asm"), ("RADV_DEBUG", "shaders")],
     "asahi": [("AGX_MESA_DEBUG", "shaders")],
+    "etnaviv": [("ETNA_MESA_DEBUG", "dump_shaders")],
     "freedreno": [("IR3_SHADER_DEBUG", "disasm")],
     "intel": [("INTEL_DEBUG", "vs,tcs,tes,gs,fs,cs,mesh,task,rt")],
     "nouveau": [("NAK_DEBUG", "print")],
@@ -168,4 +213,4 @@ if __name__ == "__main__":
         for (key, val) in DISASM[driver]:
             env[key] = val
 
-    subprocess.call(command, env=env, shell=True)
+    sys.exit(subprocess.call(command, env=env, shell=True))

@@ -14,6 +14,7 @@
 #define NOWAIT_CHECK_THRESHOLD 10 //prevent spinning
 
 #define ZINK_QUERY_RENDER_PASSES (PIPE_QUERY_DRIVER_SPECIFIC + 0)
+#define ZINK_QUERY_SUBMITS_PER_FRAME (PIPE_QUERY_DRIVER_SPECIFIC + 1)
 
 static unsigned NUM_QUERIES = 16;
 
@@ -96,6 +97,7 @@ struct zink_query {
 
 static const struct pipe_driver_query_info zink_specific_queries[] = {
    {"render-passes", ZINK_QUERY_RENDER_PASSES, { 0 }},
+   {"submits-per-frame", ZINK_QUERY_SUBMITS_PER_FRAME, { 0 }},
 };
 
 static inline int
@@ -787,7 +789,7 @@ copy_pool_results_to_buffer(struct zink_context *ctx, struct zink_query *query, 
    zink_batch_no_rp(ctx);
    /* if it's a single query that doesn't need special handling, we can copy it and be done */
    zink_batch_reference_resource_rw(ctx, res, true);
-   res->obj->unordered_read = res->obj->unordered_write = false;
+   zink_resource_disable_unordered(res, true);
    zink_resource_buffer_transfer_dst_barrier(ctx, res, offset, result_size);
    util_range_add(&res->base.b, &res->valid_buffer_range, offset, offset + result_size);
    assert(query_id < NUM_QUERIES);
@@ -960,9 +962,12 @@ begin_query(struct zink_context *ctx, struct zink_query *q)
    if (q->type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE && q->index == PIPE_STAT_QUERY_IA_VERTICES)  {
       assert(!ctx->vertices_query);
       ctx->vertices_query = q;
+      zink_mark_atom_dirty(ctx, ZINK_ATOM_GS_QUERIES);
    }
-   if (needs_stats_list(q))
+   if (needs_stats_list(q)) {
       list_addtail(&q->stats_list, &ctx->primitives_generated_queries);
+      zink_mark_atom_dirty(ctx, ZINK_ATOM_GS_QUERIES);
+   }
    zink_batch_usage_set(&q->batch_uses, ctx->bs);
    _mesa_set_add(&ctx->bs->active_queries, q);
    if (q->needs_rast_discard_workaround) {
@@ -1068,6 +1073,10 @@ zink_end_query(struct pipe_context *pctx,
    struct zink_context *ctx = zink_context(pctx);
    struct zink_query *query = (struct zink_query *)q;
 
+   if (query->suspended) {
+      list_delinit(&query->active_list);
+      query->suspended = false;
+   }
    if (query->type == PIPE_QUERY_TIMESTAMP_DISJOINT || query->type >= PIPE_QUERY_DRIVER_SPECIFIC)
       return true;
 
@@ -1090,10 +1099,6 @@ zink_end_query(struct pipe_context *pctx,
 
    if (list_is_linked(&query->stats_list))
       list_delinit(&query->stats_list);
-   if (query->suspended) {
-      list_delinit(&query->active_list);
-      query->suspended = false;
-   }
    if (is_time_query(query)) {
       update_query_id(ctx, query);
       if (query->needs_reset)
@@ -1146,6 +1151,11 @@ zink_get_query_result(struct pipe_context *pctx,
    if (query->type == ZINK_QUERY_RENDER_PASSES) {
       result->u64 = ctx->hud.render_passes;
       ctx->hud.render_passes = 0;
+      return true;
+   }
+
+   if (query->type == ZINK_QUERY_SUBMITS_PER_FRAME) {
+      result->u64 = p_atomic_read_relaxed(&ctx->hud.frame_submits);
       return true;
    }
 
@@ -1333,7 +1343,7 @@ zink_start_conditional_render(struct zink_context *ctx)
    begin_info.sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT;
    begin_info.buffer = ctx->render_condition.query->predicate->obj->buffer;
    begin_info.flags = begin_flags;
-   ctx->render_condition.query->predicate->obj->unordered_read = false;
+   zink_resource_disable_unordered(ctx->render_condition.query->predicate, false);
    VKCTX(CmdBeginConditionalRenderingEXT)(ctx->bs->cmdbuf, &begin_info);
    zink_batch_reference_resource_rw(ctx, ctx->render_condition.query->predicate, false);
    ctx->render_condition.active = true;
@@ -1516,11 +1526,14 @@ zink_get_timestamp(struct pipe_screen *pscreen)
          mesa_loge("ZINK: vkGetCalibratedTimestampsEXT failed (%s)", vk_Result_to_str(result));
       }
    } else {
-      zink_screen_lock_context(screen);
+      if (!zink_screen_lock_context(screen))
+         return 0;
       struct pipe_context *pctx = &screen->copy_context->base;
       struct pipe_query *pquery = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
-      if (!pquery)
+      if (!pquery) {
+         zink_screen_unlock_context(screen);
          return 0;
+      }
       union pipe_query_result result = {0};
       pctx->begin_query(pctx, pquery);
       pctx->end_query(pctx, pquery);

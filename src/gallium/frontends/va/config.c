@@ -38,6 +38,17 @@
 
 #include "util/u_handle_table.h"
 
+static bool
+vl_vpp_supported(struct pipe_screen *pscreen)
+{
+   return pscreen->get_video_param(pscreen,
+                                   PIPE_VIDEO_PROFILE_UNKNOWN,
+                                   PIPE_VIDEO_ENTRYPOINT_PROCESSING,
+                                   PIPE_VIDEO_CAP_SUPPORTED) ||
+          pscreen->caps.graphics || 
+          pscreen->caps.compute;
+}
+
 VAStatus
 vlVaQueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list, int *num_profiles)
 {
@@ -47,6 +58,9 @@ vlVaQueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list, int *num_
 
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
+
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: query profiles\n");
 
    *num_profiles = 0;
 
@@ -61,7 +75,8 @@ vlVaQueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list, int *num_
    }
 
    /* Support postprocessing through vl_compositor */
-   profile_list[(*num_profiles)++] = VAProfileNone;
+   if (vl_vpp_supported(pscreen))
+      profile_list[(*num_profiles)++] = VAProfileNone;
 
    return VA_STATUS_SUCCESS;
 }
@@ -77,9 +92,15 @@ vlVaQueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: query entrypoints profile=%d\n", profile);
+
    *num_entrypoints = 0;
 
    if (profile == VAProfileNone) {
+      if (!vl_vpp_supported(VL_VA_PSCREEN(ctx)))
+         return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+
       entrypoint_list[(*num_entrypoints)++] = VAEntrypointVideoProc;
       return VA_STATUS_SUCCESS;
    }
@@ -154,8 +175,16 @@ static unsigned int get_screen_supported_va_rt_formats(struct pipe_screen *pscre
                                           entrypoint) ||
        pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_YUYV,
                                           profile,
+                                          entrypoint) ||
+       pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_NV16,
+                                          profile,
                                           entrypoint))
       supported_rt_formats |= VA_RT_FORMAT_YUV422;
+
+   if (pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_P210,
+                                          profile,
+                                          entrypoint))
+      supported_rt_formats |= VA_RT_FORMAT_YUV422_10;
 
    if (pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_R8G8B8A8_UNORM,
                                           profile,
@@ -620,6 +649,10 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: create config profile=%d entrypoint=%d attrs=%d\n",
+              profile, entrypoint, num_attribs);
+
    drv = VL_VA_DRIVER(ctx);
    pscreen = VL_VA_PSCREEN(ctx);
 
@@ -631,6 +664,11 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
 
    if (profile == VAProfileNone) {
+      if (!vl_vpp_supported(pscreen)) {
+         FREE(config);
+         return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+      }
+
       if (entrypoint != VAEntrypointVideoProc) {
          FREE(config);
          return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
@@ -792,6 +830,10 @@ vlVaQueryConfigAttributes(VADriverContextP ctx, VAConfigID config_id, VAProfile 
    vlVaDriver *drv;
    vlVaConfig *config;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: query config attrs config=%u list=%p count=%d\n",
+              config_id, (void *)attrib_list, num_attribs ? *num_attribs : 0);
+
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
@@ -828,6 +870,10 @@ vlVaQueryConfigAttributes(VADriverContextP ctx, VAConfigID config_id, VAProfile 
    attrib_list[0].value = get_screen_supported_va_rt_formats(drv->pipe->screen,
                                                              config->profile,
                                                              config->entrypoint);
+
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: query config attrs success profile=%d entrypoint=%d rt=%#x count=%d\n",
+              *profile, *entrypoint, attrib_list[0].value, *num_attribs);
 
    return VA_STATUS_SUCCESS;
 }

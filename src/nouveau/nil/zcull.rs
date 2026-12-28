@@ -32,7 +32,7 @@ pub struct ZCull {
 }
 
 impl ZCull {
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub extern "C" fn nil_zcull_new(
         dev: &nv_zcull_device_info,
         x: u32,
@@ -194,8 +194,14 @@ mod tests {
     }
 
     fn check_reference(data: [u32; 5 + 16 * 2]) {
-        let [width, height, aliquot_count, normalized_aliquots, subregion_algorithm, expected_subregion_data @ ..] =
-            data;
+        let [
+            width,
+            height,
+            aliquot_count,
+            normalized_aliquots,
+            subregion_algorithm,
+            expected_subregion_data @ ..,
+        ] = data;
 
         let zcull =
             ZCull::new(&REFERENCE_DEV_INFO, 0, 0, width.into(), height.into());

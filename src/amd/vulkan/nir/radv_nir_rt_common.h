@@ -9,24 +9,32 @@
 
 #include "nir/nir_defines.h"
 
+#include "tools/radv_gamma.h"
+
 struct radv_compiler_info;
 
 bool radv_use_bvh_stack_rtn(const struct radv_compiler_info *compiler_info);
 
-nir_def *radv_build_bvh_stack_rtn_addr(nir_builder *b, nir_def *stack_idx, const struct radv_compiler_info *compiler_info,
-                                       uint32_t workgroup_size, uint32_t stack_base, uint32_t max_stack_entries);
+nir_def *radv_build_bvh_stack_rtn_addr(nir_builder *b, nir_def *stack_idx,
+                                       const struct radv_compiler_info *compiler_info, uint32_t workgroup_size,
+                                       uint32_t stack_base, uint32_t max_stack_entries);
 
-nir_def *build_addr_to_node(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *addr, nir_def *flags);
+nir_def *build_addr_to_node(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *addr,
+                            nir_def *flags);
 
 nir_def *nir_build_vec3_mat_mult(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translation);
 
-nir_def *radv_load_vertex_position(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *primitive_addr, uint32_t index);
+nir_def *radv_load_vertex_position(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                                   nir_def *primitive_addr, uint32_t index);
 
-void radv_load_wto_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr, nir_def **out);
+void radv_load_wto_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr,
+                          nir_def **out);
 
-void radv_load_otw_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr, nir_def **out);
+void radv_load_otw_matrix(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr,
+                          nir_def **out);
 
-nir_def *radv_load_custom_instance(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr);
+nir_def *radv_load_custom_instance(const struct radv_compiler_info *compiler_info, nir_builder *b,
+                                   nir_def *instance_addr);
 
 nir_def *radv_load_instance_id(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *instance_addr);
 
@@ -126,6 +134,8 @@ struct radv_ray_traversal_args {
    nir_def *cull_mask;
    nir_def *origin;
    nir_def *tmin;
+   /* The original tMax value traversal was started with. */
+   nir_def *tmax;
    nir_def *dir;
 
    struct radv_ray_traversal_vars vars;
@@ -139,6 +149,9 @@ struct radv_ray_traversal_args {
    uint32_t unset_flags;
 
    bool ignore_cull_mask;
+   bool tmin_zero;
+
+   bool write_ray_history;
 
    bool use_bvh_stack_rtn;
    radv_rt_stack_store_cb stack_store_cb;
@@ -163,5 +176,10 @@ nir_def *radv_build_ray_traversal(const struct radv_compiler_info *compiler_info
 
 nir_def *radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, nir_builder *b,
                                         const struct radv_ray_traversal_args *args);
+
+nir_def *radv_build_token_begin(nir_builder *b, const struct radv_compiler_info *compiler_info,
+                                enum radv_packed_token_type token_type, uint32_t token_size);
+
+void radv_build_token_end(nir_builder *b);
 
 #endif /* RADV_NIR_RT_COMMON_H */

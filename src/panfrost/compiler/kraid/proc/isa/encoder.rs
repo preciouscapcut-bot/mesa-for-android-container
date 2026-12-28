@@ -9,11 +9,14 @@ use quote::ToTokens;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-// We assume FAU index and flow will be handled elsewhere
+// The variable FAU page and flow are set at encode time from the sources and
+// the scheduled flow. A field pinned to an exact value (e.g. ADR, which reads
+// the PC on page 3) is a constant and must still be emitted here.
 fn skip_field(field: &InstrField) -> bool {
     match field {
         InstrField::Physical(f) => match f.name.as_str() {
-            "fau_page_index" | "flow" => true,
+            "fau_page_index" => f.expr.is_none(),
+            "flow" => true,
             _ => false,
         },
         _ => false,
@@ -36,6 +39,8 @@ const SRC_SWIZZLE_ENUMS: &[&'static str] = &[
 const DST_LANES_ENUMS: &[&'static str] = &[
     "dest_width_m",
     "dest_width_narrow_m",
+    "dest_width_replicate_m",
+    "dest_width_single_lane_16_bit_m",
     "lane_all_m",
     "load_lane_16_m",
     "load_lane_32_m",
@@ -94,7 +99,9 @@ pub enum SrcType {
     Dst,
     Src,
     SrRead,
+    SrReadSwizzle,
     SrWrite,
+    SrWriteLanes,
     PcRelOffset,
     Int(u8),
     Uint(u8),
@@ -112,6 +119,8 @@ pub enum SrcField {
     SrcModNot,
     SrIndex,
     SrCount,
+    SrDataType,
+    SrVecSize,
 }
 
 impl SrcType {
@@ -124,10 +133,22 @@ impl SrcType {
         SrcField::SrcModNeg,
         SrcField::SrcModNot,
     ];
-    const SR_READ_FIELDS: &[SrcField] =
+    const SR_READ_SWIZZLE_FIELDS: &[SrcField] =
         &[SrcField::SrIndex, SrcField::SrCount, SrcField::SrcSwizzle];
-    const SR_WRITE_FIELDS: &[SrcField] =
+    const SR_READ_FIELDS: &[SrcField] = &[
+        SrcField::SrIndex,
+        SrcField::SrCount,
+        SrcField::SrDataType,
+        SrcField::SrVecSize,
+    ];
+    const SR_WRITE_LANES_FIELDS: &[SrcField] =
         &[SrcField::SrIndex, SrcField::SrCount, SrcField::DstLanes];
+    const SR_WRITE_FIELDS: &[SrcField] = &[
+        SrcField::SrIndex,
+        SrcField::SrCount,
+        SrcField::SrDataType,
+        SrcField::SrVecSize,
+    ];
 
     fn from_field_type(field_type: &FieldType) -> SrcType {
         match field_type {
@@ -138,9 +159,8 @@ impl SrcType {
                     SrcType::HWEnum(e.clone())
                 }
             }
-            FieldType::PcRelOffsetSigned | FieldType::PcRelOffsetUnsigned => {
-                SrcType::PcRelOffset
-            }
+            FieldType::PcRelOffsetSigned(_)
+            | FieldType::PcRelOffsetUnsigned(_) => SrcType::PcRelOffset,
             FieldType::Source | FieldType::Source64 => SrcType::Src,
             FieldType::Int(bits) => SrcType::Int(*bits),
             FieldType::Uint(bits) => SrcType::Uint(*bits),
@@ -156,7 +176,9 @@ impl SrcType {
             | SrcType::Uint(_) => std::slice::from_ref(&SrcType::DIRECT),
             SrcType::Dst => SrcType::DST_FIELDS,
             SrcType::Src => SrcType::SRC_FIELDS,
+            SrcType::SrReadSwizzle => SrcType::SR_READ_SWIZZLE_FIELDS,
             SrcType::SrRead => SrcType::SR_READ_FIELDS,
+            SrcType::SrWriteLanes => SrcType::SR_WRITE_LANES_FIELDS,
             SrcType::SrWrite => SrcType::SR_WRITE_FIELDS,
         }
     }
@@ -175,8 +197,18 @@ impl SrcType {
             PcRelOffset => assert!(matches!(other, PcRelOffset)),
             Dst => assert!(matches!(other, Dst)),
             Src => assert!(matches!(other, Src)),
-            SrRead => assert!(matches!(other, SrRead)),
-            SrWrite => assert!(matches!(other, SrWrite)),
+            SrReadSwizzle => assert!(matches!(other, SrRead | SrReadSwizzle)),
+            SrRead => match other {
+                SrReadSwizzle => *self = SrReadSwizzle,
+                SrRead => (),
+                _ => panic!("Invalid merge"),
+            },
+            SrWriteLanes => assert!(matches!(other, SrWrite | SrWriteLanes)),
+            SrWrite => match other {
+                SrWriteLanes => *self = SrWriteLanes,
+                SrWrite => (),
+                _ => panic!("Invalid merge"),
+            },
             Int(s_bits) => match other {
                 Int(o_bits) => *s_bits = (*s_bits).max(*o_bits),
                 _ => panic!("Field types don't match"),
@@ -203,8 +235,8 @@ fn field_type_to_tokens(field_type: &FieldType) -> TokenStream2 {
             let ident = &e.ident;
             quote! { #ident }
         }
-        FieldType::PcRelOffsetSigned => quote! { i64 },
-        FieldType::PcRelOffsetUnsigned => quote! { u64 },
+        FieldType::PcRelOffsetSigned(_) => quote! { i64 },
+        FieldType::PcRelOffsetUnsigned(_) => quote! { u64 },
         FieldType::Source => quote! { u16 },
         FieldType::Source64 => quote! { u16 },
         FieldType::Int(bits) => {
@@ -226,7 +258,9 @@ impl ToTokens for SrcType {
             SrcType::PcRelOffset => quote! { i64 },
             SrcType::Dst => quote! { EncodedDst },
             SrcType::Src => quote! { EncodedSrc },
+            SrcType::SrReadSwizzle => quote! { SrReadSwizzle },
             SrcType::SrRead => quote! { SrRead },
+            SrcType::SrWriteLanes => quote! { SrWriteLanes },
             SrcType::SrWrite => quote! { SrWrite },
             SrcType::Int(bits) => {
                 let itype = ident!("i{}", bits.max(&8).next_power_of_two());
@@ -263,17 +297,22 @@ fn map_field_src(
     } else if field_name == "staging_register_write_index" {
         assert_eq!(sr_control, SrControl::ReadWrite);
         (SrcType::SrWrite, SrcField::SrIndex)
-    } else if field_name == "lane" && LOAD_INSTRS.contains(&&instr_name) {
-        (SrcType::SrWrite, SrcField::DstLanes)
-    } else if field_name == "lane" && STORE_INSTRS.contains(&&instr_name) {
-        (SrcType::SrRead, SrcField::SrcSwizzle)
+    } else if field_name == "lane" && LOAD_INSTRS.contains(&instr_name) {
+        (SrcType::SrWriteLanes, SrcField::DstLanes)
+    } else if field_name == "lane" && STORE_INSTRS.contains(&instr_name) {
+        (SrcType::SrReadSwizzle, SrcField::SrcSwizzle)
     } else if SRC_SWIZZLE_ENUMS.iter().any(|e| field_type.is_enum(e)) {
         (SrcType::Src, SrcField::SrcSwizzle)
     } else if DST_LANES_ENUMS.iter().any(|e| field_type.is_enum(e)) {
         if !sr_control.has_write() {
             assert!(
-                ["lane", "dest_width", "dest_width_narrow"]
-                    .contains(&field_name)
+                [
+                    "lane",
+                    "dest_width",
+                    "dest_width_narrow",
+                    "dest_width_replicate"
+                ]
+                .contains(&field_name)
             );
             (SrcType::Dst, SrcField::DstLanes)
         } else {
@@ -294,6 +333,22 @@ fn map_field_src(
     } else if field_name == "sr_write_count" {
         assert_eq!(sr_control, SrControl::ReadWrite);
         (SrcType::SrWrite, SrcField::SrCount)
+    } else if field_name == "register_format"
+        && field_type.is_enum("register_file_format_general_m")
+    {
+        if sr_control.has_read() {
+            (SrcType::SrRead, SrcField::SrDataType)
+        } else {
+            (SrcType::SrWrite, SrcField::SrDataType)
+        }
+    } else if field_name == "vecsize" {
+        if sr_control.has_read() {
+            (SrcType::SrRead, SrcField::SrVecSize)
+        } else {
+            (SrcType::SrWrite, SrcField::SrVecSize)
+        }
+    } else if field_name == "register_width" {
+        (SrcType::SrWrite, SrcField::SrDataType)
     } else {
         (SrcType::from_field_type(field_type), SrcField::Direct)
     }
@@ -333,8 +388,8 @@ impl InstrEncSrc {
         match src_type {
             SrcType::Src => format!("src{}", src_number(field_name)),
             SrcType::Dst => "dst".to_string(),
-            SrcType::SrRead => "sr_src".to_string(),
-            SrcType::SrWrite => "sr_dst".to_string(),
+            SrcType::SrRead | SrcType::SrReadSwizzle => "sr_src".to_string(),
+            SrcType::SrWrite | SrcType::SrWriteLanes => "sr_dst".to_string(),
             _ => to_snake_case(field_name),
         }
     }
@@ -383,6 +438,8 @@ impl InstrEncSrc {
             SrcField::SrcModNot => quote! { #src.not },
             SrcField::SrIndex => quote! { #src.index },
             SrcField::SrCount => quote! { #src.count },
+            SrcField::SrDataType => quote! { #src.data_type.scalar_type() },
+            SrcField::SrVecSize => quote! { #src.data_type.comps() },
         }
     }
 
@@ -408,6 +465,11 @@ impl InstrEncSrc {
             SrcField::SrCount => {
                 // This one is okay to ignore because a bunch of
                 // instructions compute it based on the variant.
+                Default::default()
+            }
+            SrcField::SrDataType | SrcField::SrVecSize => {
+                // Also a-ok, data_type isn't actually ignored but
+                // the same field maps to two different SrcFields
                 Default::default()
             }
         }
@@ -556,12 +618,19 @@ impl InstrEncSources {
 
         if matches!(
             src_type,
-            SrcType::Dst | SrcType::Src | SrcType::SrRead | SrcType::SrWrite
+            SrcType::Dst
+                | SrcType::Src
+                | SrcType::SrRead
+                | SrcType::SrReadSwizzle
+                | SrcType::SrWrite
+                | SrcType::SrWriteLanes
         ) {
             // If it comes from a src or a dst, try to look up the existing
-            // source in the list and use that
+            // source in the list and use that.  Merge the type in so that e.g.
+            // a lane field promotes an existing SrWrite to SrWriteLanes.
             let name = InstrEncSrc::src_name(field_name, &src_type);
-            if let Some(src) = self.srcs.get(&name) {
+            if let Some(src) = self.srcs.get_mut(&name) {
+                src.type_.merge(&src_type);
                 return InstrEncFieldSrc::new(
                     field_name,
                     field_type.clone(),
@@ -630,9 +699,12 @@ fn valid_field_values(
 struct InstrVariantSrcInfo {
     exists: bool,
     allowed_swizzles: Vec<EnumLiteral>,
+    is_src64: bool,
     has_abs: bool,
     has_neg: bool,
     has_not: bool,
+    // true if staging register uses the vecsize+regtype format
+    has_vecsize: bool,
 }
 
 impl InstrVariantSrcInfo {
@@ -647,9 +719,13 @@ impl InstrVariantSrcInfo {
             SrcField::EncodedSrc | SrcField::SrIndex => {
                 assert!(!self.exists);
                 self.exists = true;
+                if matches!(field_type, FieldType::Source64) {
+                    self.is_src64 = true;
+                }
             }
             SrcField::SrcSwizzle => {
                 assert!(self.allowed_swizzles.is_empty());
+                assert!(!self.has_vecsize);
                 self.allowed_swizzles =
                     valid_field_values(arch, field_type, field_restrict);
             }
@@ -663,6 +739,10 @@ impl InstrVariantSrcInfo {
                 self.has_not = true;
             }
             SrcField::SrCount => (),
+            SrcField::SrVecSize | SrcField::SrDataType => {
+                assert!(self.allowed_swizzles.is_empty());
+                self.has_vecsize = true;
+            }
             _ => panic!("Invalid Src field"),
         }
     }
@@ -671,9 +751,11 @@ impl InstrVariantSrcInfo {
 impl ToTokens for InstrVariantSrcInfo {
     fn to_tokens(&self, ts: &mut TokenStream2) {
         let InstrVariantSrcInfo {
+            is_src64,
             has_abs,
             has_neg,
             has_not,
+            has_vecsize,
             ..
         } = self;
 
@@ -693,9 +775,11 @@ impl ToTokens for InstrVariantSrcInfo {
                 allowed_swizzles: unsafe {
                     U8EnumSet::from_u8_array([#swizzles_ts])
                 },
+                is_src64: #is_src64,
                 has_abs: #has_abs,
                 has_neg: #has_neg,
                 has_not: #has_not,
+                has_vecsize: #has_vecsize,
             }
         });
     }
@@ -705,6 +789,8 @@ impl ToTokens for InstrVariantSrcInfo {
 struct InstrVariantDstInfo {
     exists: bool,
     is_sr: bool,
+    // true if staging register uses the vecsize+regtype form
+    has_vecsize: bool,
     allowed_lanes: Vec<EnumLiteral>,
 }
 
@@ -724,10 +810,15 @@ impl InstrVariantDstInfo {
             }
             SrcField::DstLanes => {
                 assert!(self.allowed_lanes.is_empty());
+                assert!(!self.has_vecsize);
                 self.allowed_lanes =
                     valid_field_values(arch, field_type, field_restrict);
             }
             SrcField::SrCount => (),
+            SrcField::SrDataType | SrcField::SrVecSize => {
+                assert!(self.allowed_lanes.is_empty());
+                self.has_vecsize = true;
+            }
             _ => panic!("Invalid Dst field"),
         }
     }
@@ -735,7 +826,9 @@ impl InstrVariantDstInfo {
 
 impl ToTokens for InstrVariantDstInfo {
     fn to_tokens(&self, ts: &mut TokenStream2) {
-        let InstrVariantDstInfo { is_sr, .. } = self;
+        let InstrVariantDstInfo {
+            is_sr, has_vecsize, ..
+        } = self;
 
         assert!(self.exists);
         let mut lanes_ts = TokenStream2::new();
@@ -753,6 +846,7 @@ impl ToTokens for InstrVariantDstInfo {
                 allowed_lanes: unsafe {
                     U8EnumSet::from_u8_array([#lanes_ts])
                 },
+                has_vecsize: #has_vecsize,
             }
         });
     }
@@ -761,6 +855,8 @@ impl ToTokens for InstrVariantDstInfo {
 struct InstrVariantInfo {
     ident: Ident,
     arch: Range<u8>,
+    exec_unit: Ident,
+    exec_time: u8,
     is_message: bool,
     srcs: Vec<InstrVariantSrcInfo>,
     sr_src: Option<InstrVariantSrcInfo>,
@@ -779,6 +875,8 @@ impl InstrVariantInfo {
 
         InstrVariantInfo {
             ident,
+            exec_unit: ident!("{}", to_camel_case(&instr.exec_unit)),
+            exec_time: instr.exec_time,
             arch: instr.arch.clone(),
             is_message: false,
             srcs: Default::default(),
@@ -815,7 +913,7 @@ impl InstrVariantInfo {
                     field_restrict,
                 );
             }
-            SrcType::SrRead => {
+            SrcType::SrRead | SrcType::SrReadSwizzle => {
                 self.sr_src.get_or_insert_default().add_field(
                     self.arch.clone(),
                     src_field,
@@ -823,7 +921,7 @@ impl InstrVariantInfo {
                     field_restrict,
                 );
             }
-            SrcType::Dst | SrcType::SrWrite => {
+            SrcType::Dst | SrcType::SrWrite | SrcType::SrWriteLanes => {
                 self.dst.get_or_insert_default().add_field(
                     self.arch.clone(),
                     src_field,
@@ -839,7 +937,11 @@ impl InstrVariantInfo {
 impl ToTokens for InstrVariantInfo {
     fn to_tokens(&self, ts: &mut TokenStream2) {
         let InstrVariantInfo {
-            ident, is_message, ..
+            ident,
+            exec_unit,
+            exec_time,
+            is_message,
+            ..
         } = self;
 
         let mut src_infos_ts = TokenStream2::new();
@@ -862,6 +964,8 @@ impl ToTokens for InstrVariantInfo {
 
         ts.extend(quote! {
             const #ident: InstructionInfo = InstructionInfo {
+                exec_unit: ExecUnit::#exec_unit,
+                exec_time: #exec_time,
                 is_message: #is_message,
                 srcs: #srcs_ts,
                 sr_src: #sr_src_ts,
@@ -908,6 +1012,10 @@ impl InstrEncVariant {
                     // Physical fields only show up as sources if we can't
                     // automatically calculate them.
                     if f.expr.is_some() {
+                        // A hardcoded slot (exact="slot0") is still a message
+                        if f.name == "message_slot_index" {
+                            info.is_message = true;
+                        }
                         continue;
                     }
                     let restrict = f.restrict.clone();
@@ -1298,18 +1406,20 @@ pub fn gen_encoder(
 
     let mut ts = quote! {
         use crate::isa::*;
-        use crate::bitview::*;
         use crate::data_type::DataType;
-        use compiler::bitset::ConstBitSet;
-        use compiler::enum_as_u8::EnumAsU8;
+        use mesa_util::bitset::ConstBitSet;
+        use mesa_util::bitview::*;
+        use mesa_util::enum_as_u8::EnumAsU8;
+        use mesa_util_proc::EnumAsU8;
+        use super::{SrRead, SrWrite};
 
         pub type InstructionInfo = super::InstructionInfo<SrcSwizzle, DstLanes>;
         pub type InstructionSrcInfo = super::InstructionSrcInfo<SrcSwizzle>;
         pub type InstructionDstInfo = super::InstructionDstInfo<DstLanes>;
         pub type EncodedSrc = super::EncodedSrc<SrcSwizzle>;
         pub type EncodedDst = super::EncodedDst<DstLanes>;
-        pub type SrRead = super::SrRead<SrcSwizzle>;
-        pub type SrWrite = super::SrWrite<DstLanes>;
+        pub type SrReadSwizzle = super::SrReadSwizzle<SrcSwizzle>;
+        pub type SrWriteLanes = super::SrWriteLanes<DstLanes>;
     };
     declare_expr_helpers(&mut ts);
 
@@ -1317,11 +1427,23 @@ pub fn gen_encoder(
         .add_meta_enum(
             "src_swizzle",
             SRC_SWIZZLE_ENUMS.iter().cloned(),
-            ["h01", "b0123"],
+            [
+                (("swiz_m", "h01"), "none"),
+                (("swiz_int_m", "h01"), "none"),
+                (("lanes_int_m", "b0123"), "none"),
+            ],
         )
         .expect("Failed to create src_swizzle meta-enum");
     isa.enums
-        .add_meta_enum("dst_lanes", DST_LANES_ENUMS.iter().cloned(), [])
+        .add_meta_enum(
+            "dst_lanes",
+            DST_LANES_ENUMS.iter().cloned(),
+            [
+                (("dest_width_narrow_m", "h01"), "hf01"),
+                (("dest_width_narrow_m", "h0"), "hf0"),
+                (("dest_width_narrow_m", "h1"), "hf1"),
+            ],
+        )
         .expect("Failed to create dst_lanes meta-enum");
     isa.enums
         .add_meta_enum(
@@ -1358,6 +1480,15 @@ pub fn gen_encoder(
         .expect("Failed to create sample_position meta-enum");
 
     isa.enums.declare(&mut ts, true);
+
+    ts.extend(quote! {
+        struct FauSpecialIndexPage { }
+        impl FauSpecialPageResolver for FauSpecialIndexPage {
+            type P0 = FauSpecialIndexPage0T;
+            type P1 = FauSpecialIndexPage1T;
+            type P3 = FauSpecialIndexPage3T;
+        }
+    });
 
     let mut instrs: BTreeMap<_, InstrEnc> = Default::default();
     for i in isa.instrs {

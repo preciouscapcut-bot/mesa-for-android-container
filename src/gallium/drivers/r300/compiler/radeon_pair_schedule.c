@@ -10,10 +10,10 @@
 #include "radeon_compiler.h"
 #include "radeon_compiler_util.h"
 #include "radeon_dataflow.h"
-#include "radeon_list.h"
 #include "radeon_variable.h"
 
 #include "util/u_debug.h"
+#include "util/u_dynarray.h"
 
 #define VERBOSE 0
 
@@ -60,7 +60,7 @@ struct schedule_instruction {
    unsigned TexReadCount;
 
    /** For TEX instructions a list of readers */
-   struct rc_list *TexReaders;
+   struct util_dynarray TexReaders;
 };
 
 /**
@@ -129,10 +129,11 @@ struct schedule_state {
    struct schedule_instruction *ReadyAlpha;
    struct schedule_instruction *ReadyTEX;
    /*@}*/
-   struct rc_list *PendingTEX;
+   struct util_dynarray PendingTEX;
 
    void (*CalcScore)(struct schedule_instruction *);
-   long max_tex_group;
+   int PresubNopScore;
+   int64_t max_tex_group;
    unsigned PrevBlockHasTex : 1;
    unsigned PrevBlockHasKil : 1;
    /* Number of TEX in the current block */
@@ -333,6 +334,8 @@ calc_score_r300(struct schedule_instruction *sinst)
 }
 
 #define NO_READ_TEX_SCORE (1 << 16)
+#define PRESUB_NOP_SCORE_R300 2
+#define PRESUB_NOP_SCORE_R500 3
 
 static void
 calc_score_readers(struct schedule_instruction *sinst)
@@ -346,9 +349,70 @@ calc_score_readers(struct schedule_instruction *sinst)
       }
       if (get_tex_read_count(sinst) == 0) {
          sinst->Score |= NO_READ_TEX_SCORE;
+         /* One point here lets a merged pair beat a single RGB or
+	  * alpha instruction with one more temporary read. This usually
+	  * lead to unlocking more pairing options later.
+          */
+         if (sinst->PairedInst)
+            sinst->Score++;
       }
       score_no_output(sinst);
    }
+}
+
+static unsigned
+presub_read_mask(struct rc_pair_sub_instruction *sub)
+{
+   unsigned mask = 0;
+   const struct rc_opcode_info *info = rc_get_opcode_info(sub->Opcode);
+
+   for (unsigned i = 0; i < info->NumSrcRegs; i++) {
+      if (sub->Arg[i].Source == RC_PAIR_PRESUB_SRC)
+         mask |= rc_swizzle_to_writemask(sub->Arg[i].Swizzle);
+   }
+   return mask;
+}
+
+static bool
+sub_instruction_reads_presub_from_prev(struct rc_pair_sub_instruction *sub,
+                                       struct rc_pair_sub_instruction *prev, unsigned read_mask)
+{
+   unsigned int num_src;
+
+   if (!(read_mask & prev->WriteMask))
+      return false;
+
+   num_src = rc_presubtract_src_reg_count(sub->Src[RC_PAIR_PRESUB_SRC].Index);
+   for (unsigned int i = 0; i < num_src; i++) {
+      unsigned int index = sub->Src[i].Index;
+
+      if (sub->Src[i].File == RC_FILE_TEMPORARY && index == prev->DestIndex)
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+instruction_reads_presub_from_prev(struct rc_instruction *inst)
+{
+   struct rc_instruction *prev = inst->Prev;
+
+   /* We don't need a nop if the previous instruction is a TEX. */
+   if (inst->Type != RC_INSTRUCTION_PAIR || prev->Type != RC_INSTRUCTION_PAIR)
+      return false;
+
+   if (!inst->U.P.RGB.Src[RC_PAIR_PRESUB_SRC].Used &&
+       !inst->U.P.Alpha.Src[RC_PAIR_PRESUB_SRC].Used)
+      return false;
+
+   /* Either ALU can read RGB or alpha presubtract components. */
+   unsigned read_mask = presub_read_mask(&inst->U.P.RGB) | presub_read_mask(&inst->U.P.Alpha);
+
+   return sub_instruction_reads_presub_from_prev(&inst->U.P.RGB, &prev->U.P.RGB,
+                                                read_mask & RC_MASK_XYZ) ||
+          sub_instruction_reads_presub_from_prev(&inst->U.P.Alpha, &prev->U.P.Alpha,
+                                                read_mask & RC_MASK_W);
 }
 
 /**
@@ -399,16 +463,14 @@ commit_update_writes(struct schedule_state *s, struct schedule_instruction *sins
 static void
 notify_sem_wait(struct schedule_state *s)
 {
-   struct rc_list *pend_ptr;
-   for (pend_ptr = s->PendingTEX; pend_ptr; pend_ptr = pend_ptr->Next) {
-      struct rc_list *read_ptr;
-      struct schedule_instruction *pending = pend_ptr->Item;
-      for (read_ptr = pending->TexReaders; read_ptr; read_ptr = read_ptr->Next) {
-         struct schedule_instruction *reader = read_ptr->Item;
+   util_dynarray_foreach(&s->PendingTEX, struct schedule_instruction *, pending_ptr) {
+      struct schedule_instruction *pending = *pending_ptr;
+      util_dynarray_foreach(&pending->TexReaders, struct schedule_instruction *, reader_ptr) {
+         struct schedule_instruction *reader = *reader_ptr;
          reader->TexReadCount--;
       }
    }
-   s->PendingTEX = NULL;
+   util_dynarray_clear(&s->PendingTEX);
 }
 
 static void
@@ -476,7 +538,7 @@ emit_all_tex(struct schedule_state *s, struct rc_instruction *before)
          readytex->Instruction->U.I.TexSemAcquire = 1;
          readytex->Instruction->U.I.TexSemWait = 1;
       }
-      rc_list_add(&s->PendingTEX, rc_list(&s->C->Pool, readytex));
+      util_dynarray_append(&s->PendingTEX, readytex);
       readytex = readytex->NextReady;
    }
 }
@@ -517,10 +579,20 @@ merge_presub_sources(struct rc_pair_instruction *dst_full, struct rc_pair_sub_in
 
    info = rc_get_opcode_info(dst_full->RGB.Opcode);
 
-   if (dst_sub->Src[RC_PAIR_PRESUB_SRC].Used)
-      return 0;
-
    srcp_regs = rc_presubtract_src_reg_count(src.Src[RC_PAIR_PRESUB_SRC].Index);
+   /* Both instructions can share an identical presubtract operation. */
+   if (dst_sub->Src[RC_PAIR_PRESUB_SRC].Used) {
+      if (dst_sub->Src[RC_PAIR_PRESUB_SRC].Index != src.Src[RC_PAIR_PRESUB_SRC].Index)
+         return 0;
+
+      for (srcp_src = 0; srcp_src < srcp_regs; srcp_src++) {
+         if (dst_sub->Src[srcp_src].File != src.Src[srcp_src].File ||
+             dst_sub->Src[srcp_src].Index != src.Src[srcp_src].Index)
+            return 0;
+      }
+      return 1;
+   }
+
    for (srcp_src = 0; srcp_src < srcp_regs; srcp_src++) {
       unsigned int arg;
       int free_source;
@@ -703,52 +775,6 @@ merge_instructions(struct rc_pair_instruction *rgb, struct rc_pair_instruction *
 }
 
 static void
-presub_nop(struct rc_instruction *emitted)
-{
-   int prev_rgb_index, prev_alpha_index, i, num_src;
-
-   /* We don't need a nop if the previous instruction is a TEX. */
-   if (emitted->Prev->Type != RC_INSTRUCTION_PAIR) {
-      return;
-   }
-   if (emitted->Prev->U.P.RGB.WriteMask)
-      prev_rgb_index = emitted->Prev->U.P.RGB.DestIndex;
-   else
-      prev_rgb_index = -1;
-   if (emitted->Prev->U.P.Alpha.WriteMask)
-      prev_alpha_index = emitted->Prev->U.P.Alpha.DestIndex;
-   else
-      prev_alpha_index = 1;
-
-   /* Check the previous rgb instruction */
-   if (emitted->U.P.RGB.Src[RC_PAIR_PRESUB_SRC].Used) {
-      num_src = rc_presubtract_src_reg_count(emitted->U.P.RGB.Src[RC_PAIR_PRESUB_SRC].Index);
-      for (i = 0; i < num_src; i++) {
-         unsigned int index = emitted->U.P.RGB.Src[i].Index;
-         if (emitted->U.P.RGB.Src[i].File == RC_FILE_TEMPORARY &&
-             (index == prev_rgb_index || index == prev_alpha_index)) {
-            emitted->Prev->U.P.Nop = 1;
-            return;
-         }
-      }
-   }
-
-   /* Check the previous alpha instruction. */
-   if (!emitted->U.P.Alpha.Src[RC_PAIR_PRESUB_SRC].Used)
-      return;
-
-   num_src = rc_presubtract_src_reg_count(emitted->U.P.Alpha.Src[RC_PAIR_PRESUB_SRC].Index);
-   for (i = 0; i < num_src; i++) {
-      unsigned int index = emitted->U.P.Alpha.Src[i].Index;
-      if (emitted->U.P.Alpha.Src[i].File == RC_FILE_TEMPORARY &&
-          (index == prev_rgb_index || index == prev_alpha_index)) {
-         emitted->Prev->U.P.Nop = 1;
-         return;
-      }
-   }
-}
-
-static void
 rgb_to_alpha_remap(struct schedule_state *s, struct rc_instruction *inst,
                    struct rc_pair_instruction_arg *arg, rc_register_file old_file,
                    rc_swizzle old_swz, unsigned int new_index)
@@ -770,6 +796,9 @@ rgb_to_alpha_remap(struct schedule_state *s, struct rc_instruction *inst,
    }
 
    arg->Source = new_src_index;
+
+   /* The old RGB source may now be unused. Free its slot for later pairing. */
+   rc_pair_update_source_usage(&inst->U.P);
 }
 
 static int
@@ -791,6 +820,7 @@ can_convert_opcode_to_alpha(unsigned int opcode)
    case RC_OPCODE_DDX:
    case RC_OPCODE_DDY:
    case RC_OPCODE_DP2:
+   case RC_OPCODE_DP2A:
    case RC_OPCODE_DP3:
    case RC_OPCODE_DP4:
       return 0;
@@ -881,10 +911,14 @@ convert_rgb_to_alpha(struct schedule_state *s, struct schedule_instruction *sche
    /* Even though we checked that we can convert to alpha previously, it is
     * possible that another rgb source of the reader instructions was already
     * converted to alpha and we thus have no longer free alpha sources.
+    * An operand reading both RGB and alpha can reuse RGB source 2 while earlier
+    * alpha sources remain free, so check all three.
     */
    for (i = 0; i < sched_inst->GlobalReaders.ReaderCount; i++) {
       struct rc_reader reader = sched_inst->GlobalReaders.Readers[i];
-      if (reader.Inst->U.P.Alpha.Src[2].Used)
+      if (reader.Inst->U.P.Alpha.Src[0].Used &&
+          reader.Inst->U.P.Alpha.Src[1].Used &&
+          reader.Inst->U.P.Alpha.Src[2].Used)
          return 0;
    }
 
@@ -968,6 +1002,7 @@ try_convert_and_pair(struct schedule_state *s, struct schedule_instruction **ins
 {
    struct schedule_instruction *list_ptr = *inst_list;
    while (list_ptr && *inst_list && (*inst_list)->NextReady) {
+      struct schedule_instruction *next = list_ptr->NextReady;
       int paired = 0;
       if (list_ptr->Instruction->U.P.Alpha.Opcode != RC_OPCODE_NOP &&
           list_ptr->Instruction->U.P.RGB.Opcode != RC_OPCODE_REPL_ALPHA) {
@@ -994,7 +1029,7 @@ try_convert_and_pair(struct schedule_state *s, struct schedule_instruction **ins
       }
       if (!paired) {
       next:
-         list_ptr = list_ptr->NextReady;
+         list_ptr = next;
       }
    }
 }
@@ -1046,13 +1081,22 @@ pair_instructions(struct schedule_state *s)
 static void
 update_max_score(struct schedule_state *s, struct schedule_instruction **list, int *max_score,
                  struct schedule_instruction **max_inst_out,
-                 struct schedule_instruction ***list_out)
+                 struct schedule_instruction ***list_out, struct rc_instruction *prev)
 {
    struct schedule_instruction *list_ptr;
    for (list_ptr = *list; list_ptr; list_ptr = list_ptr->NextReady) {
+      struct rc_instruction candidate = *list_ptr->Instruction;
       int score;
+
       s->CalcScore(list_ptr);
       score = list_ptr->Score;
+
+      /* Ready-list candidates are not inserted yet, so test them against
+       * the current scheduled tail.
+       */
+      candidate.Prev = prev;
+      if (instruction_reads_presub_from_prev(&candidate))
+         score = MAX2(0, score - s->PresubNopScore);
       if (!*max_inst_out || score > *max_score) {
          *max_score = score;
          *max_inst_out = list_ptr;
@@ -1095,9 +1139,9 @@ emit_instruction(struct schedule_state *s, struct rc_instruction *before)
       }
       tex_count++;
    }
-   update_max_score(s, &s->ReadyFullALU, &max_score, &max_inst, &max_list);
-   update_max_score(s, &s->ReadyRGB, &max_score, &max_inst, &max_list);
-   update_max_score(s, &s->ReadyAlpha, &max_score, &max_inst, &max_list);
+   update_max_score(s, &s->ReadyFullALU, &max_score, &max_inst, &max_list, before->Prev);
+   update_max_score(s, &s->ReadyRGB, &max_score, &max_inst, &max_list, before->Prev);
+   update_max_score(s, &s->ReadyAlpha, &max_score, &max_inst, &max_list, before->Prev);
 
    if (tex_count >= s->max_tex_group || max_score == -1 ||
        (s->TEXCount > 0 && tex_count == s->TEXCount) ||
@@ -1109,7 +1153,8 @@ emit_instruction(struct schedule_state *s, struct rc_instruction *before)
       rc_insert_instruction(before->Prev, max_inst->Instruction);
       commit_alu_instruction(s, max_inst);
 
-      presub_nop(before->Prev);
+      if (instruction_reads_presub_from_prev(before->Prev))
+         before->Prev->Prev->U.P.Nop = 1;
    }
 }
 
@@ -1122,7 +1167,7 @@ add_tex_reader(struct schedule_state *s, struct schedule_instruction *writer,
       return;
    }
    reader->TexReadCount++;
-   rc_list_add(&writer->TexReaders, rc_list(&s->C->Pool, reader));
+   util_dynarray_append(&writer->TexReaders, reader);
 }
 
 static void
@@ -1160,13 +1205,13 @@ scan_read(void *data, struct rc_instruction *inst, rc_register_file file, unsign
 
    DBG("%i: read %i[%i] chan %i\n", s->Current->Instruction->IP, file, index, chan);
 
-   reader = memory_pool_malloc(&s->C->Pool, sizeof(*reader));
+   reader = linear_alloc(s->C->Pool, struct reg_value_reader);
    reader->Reader = s->Current;
    if (!*v) {
       /* In this situation, the instruction reads from a register
        * that hasn't been written to or read from in the current
        * block. */
-      *v = memory_pool_malloc(&s->C->Pool, sizeof(struct reg_value));
+      *v = linear_alloc(s->C->Pool, struct reg_value);
       memset(*v, 0, sizeof(struct reg_value));
       (*v)->Readers = reader;
    } else {
@@ -1201,7 +1246,7 @@ scan_write(void *data, struct rc_instruction *inst, rc_register_file file, unsig
 
    DBG("%i: write %i[%i] chan %i\n", s->Current->Instruction->IP, file, index, chan);
 
-   newv = memory_pool_malloc(&s->C->Pool, sizeof(*newv));
+   newv = linear_alloc(s->C->Pool, struct reg_value);
    memset(newv, 0, sizeof(*newv));
 
    newv->Writer = s->Current;
@@ -1239,8 +1284,9 @@ schedule_block(struct schedule_state *s, struct rc_instruction *begin, struct rc
    /* Scan instructions for data dependencies */
    ip = 0;
    for (struct rc_instruction *inst = begin; inst != end; inst = inst->Next) {
-      s->Current = memory_pool_malloc(&s->C->Pool, sizeof(*s->Current));
+      s->Current = linear_alloc(s->C->Pool, struct schedule_instruction);
       memset(s->Current, 0, sizeof(struct schedule_instruction));
+      util_dynarray_init(&s->Current->TexReaders, s->C->Pool);
 
       if (inst->Type == RC_INSTRUCTION_NORMAL) {
          const struct rc_opcode_info *info = rc_get_opcode_info(inst->U.I.Opcode);
@@ -1311,10 +1357,13 @@ rc_pair_schedule(struct radeon_compiler *cc, void *user)
    memset(&s, 0, sizeof(s));
    s.Opt = *opt;
    s.C = &c->Base;
+   util_dynarray_init(&s.PendingTEX, s.C->Pool);
    if (s.C->is_r500) {
       s.CalcScore = calc_score_readers;
+      s.PresubNopScore = PRESUB_NOP_SCORE_R500;
    } else {
       s.CalcScore = calc_score_r300;
+      s.PresubNopScore = PRESUB_NOP_SCORE_R300;
    }
    /* max_tex_group is mostly R500 optimization, for R300-R400 we want to group as much
     * as we can, otherwise we risk running out of TEX indirections.
@@ -1360,7 +1409,7 @@ rc_pair_schedule(struct radeon_compiler *cc, void *user)
       memset(s.Temporary, 0, sizeof(s.Temporary));
       s.TEXCount = 0;
       schedule_block(&s, first, inst);
-      if (s.PendingTEX) {
+      if (s.PendingTEX.size != 0) {
          s.PrevBlockHasTex = 1;
       }
    }

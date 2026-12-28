@@ -7,7 +7,40 @@
 
 #include "compiler/nir/nir_builder.h"
 #include "r300_screen.h"
+#include "util/log.h"
 #include "util/u_endian.h"
+#include "util/u_math.h"
+
+static bool
+r300_nir_stub_deriv_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_coarse:
+      break;
+   default:
+      return false;
+   }
+
+   mesa_logw_once("r300: WARNING: Shader is trying to use derivatives, "
+                  "but the hardware doesn't support it. "
+                  "Expect possible misrendering (it's not a bug, do not report it).");
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_rewrite_uses(&intr->def,
+                        nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+r300_nir_stub_deriv(nir_shader *s)
+{
+   return nir_shader_intrinsics_pass(s, r300_nir_stub_deriv_instr,
+                                     nir_metadata_control_flow, NULL);
+}
 
 bool
 r300_is_only_used_as_float(const nir_alu_instr *instr)
@@ -139,6 +172,33 @@ remove_clip_vertex(nir_builder *b, nir_instr *instr, UNUSED void *_)
 }
 
 static bool
+r300_should_scalarize_bcsel(const nir_alu_instr *alu)
+{
+   /* Scalarize bcsels that update a single vector component, such as:
+    *
+    * 32x3 %a = vec3 %new1, %old.y, %old.z
+    * 32x3 %b = vec3 %new2, %old.y, %old.z
+    * 32x3 %c = bcsel %cond.xxx, %a, %b
+    *
+    * The selects for the unchanged components fold away and the remaining
+    * scalar select can expose optimizations such as fmin/fmax.
+    */
+   unsigned num_different = 0;
+
+   for (unsigned i = 0; i < alu->def.num_components; i++) {
+      nir_scalar src1 = nir_scalar_resolved(alu->src[1].src.ssa,
+                                            alu->src[1].swizzle[i]);
+      nir_scalar src2 = nir_scalar_resolved(alu->src[2].src.ssa,
+                                            alu->src[2].swizzle[i]);
+
+      if (!nir_scalar_equal(src1, src2) && ++num_different > 1)
+         return false;
+   }
+
+   return num_different == 1;
+}
+
+static bool
 r300_alu_to_scalar_filter_cb(const nir_instr *instr, const void *data)
 {
    if (instr->type != nir_instr_type_alu)
@@ -146,6 +206,34 @@ r300_alu_to_scalar_filter_cb(const nir_instr *instr, const void *data)
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    switch (alu->op) {
+   case nir_op_fdot2:
+      /* Expose MADs in normal reconstruction from squared vec2 lengths. */
+      return *(const bool *)data && nir_alu_srcs_equal(alu, alu, 0, 1);
+   case nir_op_fmul:
+   case nir_op_fadd:
+   case nir_op_fneg: {
+      if (!*(const bool *)data)
+         return false;
+
+      /* Scalarize zeros mixed with computed components to allow per-channel
+       * constant folding, but leave constant vectors intact to avoid extra
+       * moves rebuilding their users.
+       */
+      unsigned zero_components = 0;
+      for (unsigned i = 0; i < alu->def.num_components; i++) {
+         for (unsigned j = 0; j < nir_op_infos[alu->op].num_inputs; j++) {
+            if (nir_src_is_const(alu->src[j].src))
+               continue;
+            nir_scalar src = nir_scalar_resolved(alu->src[j].src.ssa,
+                                                 alu->src[j].swizzle[i]);
+            if (nir_scalar_is_const(src) && nir_scalar_as_float(src) == 0.0) {
+               zero_components++;
+               break;
+            }
+         }
+      }
+      return zero_components && zero_components < alu->def.num_components;
+   }
    case nir_op_ball_fequal2:
    case nir_op_ball_fequal3:
    case nir_op_ball_fequal4:
@@ -159,6 +247,8 @@ r300_alu_to_scalar_filter_cb(const nir_instr *instr, const void *data)
    case nir_op_bany_inequal3:
    case nir_op_bany_inequal4:
       return true;
+   case nir_op_bcsel:
+      return r300_should_scalarize_bcsel(alu);
    default:
       break;
    }
@@ -170,6 +260,7 @@ void
 r300_optimize_nir(struct nir_shader *s, struct r300_screen *screen)
 {
    bool is_r500 = screen->caps.is_r500;
+   bool scalarize_fs_alu = s->info.stage == MESA_SHADER_FRAGMENT && !is_r500;
 
    if (s->info.stage == MESA_SHADER_VERTEX && screen->caps.has_tcl) {
       /* There is no HW support for gl_ClipVertex, so we just remove it early. */
@@ -186,6 +277,8 @@ r300_optimize_nir(struct nir_shader *s, struct r300_screen *screen)
                var->data.driver_location--;
             }
          }
+         assert(s->num_outputs > 0);
+         s->num_outputs--;
          NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_out, NULL);
          fprintf(stderr, "r300: no HW support for clip vertex, expect misrendering.\n");
 #if !UTIL_ARCH_BIG_ENDIAN
@@ -194,12 +287,20 @@ r300_optimize_nir(struct nir_shader *s, struct r300_screen *screen)
       }
    }
 
+   /* R300/R400 doesn't support derivatives in FS, we replace it with zero,
+    * emit warning and hope for the best. */
+   if (s->info.stage == MESA_SHADER_FRAGMENT && !is_r500)
+      NIR_PASS(_, s, r300_nir_stub_deriv);
+
+   NIR_PASS(_, s, nir_opt_reassociate_matrix_mul);
+
    bool progress;
    do {
       progress = false;
       NIR_PASS(_, s, nir_lower_vars_to_ssa);
 
-      NIR_PASS(progress, s, nir_lower_alu_to_scalar, r300_alu_to_scalar_filter_cb, NULL);
+      NIR_PASS(progress, s, nir_lower_alu_to_scalar, r300_alu_to_scalar_filter_cb,
+               &scalarize_fs_alu);
       NIR_PASS(progress, s, nir_opt_copy_prop);
       NIR_PASS(progress, s, r300_nir_lower_flrp);
       NIR_PASS(progress, s, nir_opt_algebraic);
@@ -248,6 +349,7 @@ r300_optimize_nir(struct nir_shader *s, struct r300_screen *screen)
       if (!progress)
          NIR_PASS(progress, s, nir_lower_undef_to_zero, NULL);
       NIR_PASS(progress, s, nir_opt_loop_unroll);
+      NIR_PASS(progress, s, nir_opt_licm, NULL);
 
       /* Try to fold addressing math into ubo_vec4's base to avoid load_consts
        * and ALU ops for it.
@@ -304,6 +406,59 @@ r300_check_control_flow(nir_shader *s)
    return NULL;
 }
 
+char *
+r300_check_fs_inputs(nir_shader *s)
+{
+   uint64_t coord_inputs =
+      s->info.inputs_read &
+      (VARYING_BIT_FOGC |
+       VARYING_BITS_TEX_ANY |
+       BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING));
+   unsigned num_coord_inputs = util_bitcount64(coord_inputs);
+
+   if ((s->info.inputs_read & VARYING_BIT_POS) ||
+       BITSET_TEST(s->info.system_values_read, SYSTEM_VALUE_FRAG_COORD))
+      num_coord_inputs++;
+
+   if ((s->info.inputs_read & VARYING_BIT_PNTC) ||
+       BITSET_TEST(s->info.system_values_read, SYSTEM_VALUE_POINT_COORD))
+      num_coord_inputs++;
+
+   if (num_coord_inputs > 8) {
+      return ralloc_asprintf(s, "Fragment shader uses %u coordinate interpolators, "
+                            "but R300/R400 support only 8.", num_coord_inputs);
+   }
+
+   return NULL;
+}
+
+bool
+r300_nir_lower_frontface(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   b.cursor = nir_after_impl(impl);
+
+   /* Emit FACE as 1 for front-facing fragments and 0 for back-facing. */
+   nir_variable *color = nir_variable_create(nir, nir_var_shader_out,
+                                             glsl_vec4_type(),
+                                             "r300_frontface_color");
+   color->data.location = VARYING_SLOT_COL0;
+   color->data.driver_location = nir->num_outputs++;
+   color->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+   nir_store_var(&b, color, nir_imm_vec4(&b, 1, 1, 1, 1), 0xf);
+
+   nir_variable *bcolor = nir_variable_create(nir, nir_var_shader_out,
+                                              glsl_vec4_type(),
+                                              "r300_frontface_bcolor");
+   bcolor->data.location = VARYING_SLOT_BFC0;
+   bcolor->data.driver_location = nir->num_outputs++;
+   bcolor->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+   nir_store_var(&b, bcolor, nir_imm_zero(&b, 4, 32), 0xf);
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* Add a generic output that mirrors gl_Position, is placed in the first free VAR slot
  * and used as WPOS by the r300 fragment shader.
  */
@@ -329,6 +484,7 @@ r300_nir_add_wpos(nir_shader *nir, nir_variable **wpos_var_out)
    nir_variable *wpos_var = nir_variable_create(nir, nir_var_shader_out,
                                                 glsl_vec4_type(), "r300_wpos");
    wpos_var->data.location = VARYING_SLOT_VAR0 + last_var + 1;
+   wpos_var->data.driver_location = nir->num_outputs++;
    wpos_var->data.interpolation = INTERP_MODE_SMOOTH;
 
    if (wpos_var_out)

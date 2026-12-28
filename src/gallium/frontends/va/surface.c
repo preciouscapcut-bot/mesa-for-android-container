@@ -37,11 +37,108 @@
 #include "util/set.h"
 #include "util/os_file.h"
 
-#include "vl/vl_compositor.h"
+#include "vl/vl_proc.h"
 #include "vl/vl_video_buffer.h"
 #include "vl/vl_winsys.h"
 
 #include "va_private.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include "drm-uapi/dma-buf.h"
+#endif
+
+static bool
+vl_va_export_debug_enabled(void)
+{
+   const char *e = getenv("DMD_VA_LOG");
+   return e && strcmp(e, "1") == 0;
+}
+
+static bool
+vl_va_bridge_skip_clear(void)
+{
+   const char *e = getenv("TERMUX_VA_BRIDGE");
+   return e && (!strcmp(e, "1") || !strcmp(e, "true"));
+}
+
+static bool
+vl_va_export_no_wait(void)
+{
+   const char *e = getenv("DMD_VA_EXPORT_NO_WAIT");
+   return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+}
+
+bool
+vlVaSurfaceNoWait(void)
+{
+   const char *e = getenv("DMD_VA_SURFACE_NO_WAIT");
+   if (e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y'))
+      return true;
+   if (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N'))
+      return false;
+
+   return false;
+}
+
+#define TVA_EXPORT_LOG(...) do { \
+   if (vl_va_export_debug_enabled()) \
+      fprintf(stderr, "tva-export: " __VA_ARGS__); \
+} while (0)
+
+#ifndef _WIN32
+static void
+vl_va_export_probe_fd(int fd, uint64_t size, int plane)
+{
+   const char *e = getenv("DMD_VA_PROBE");
+   if (!e || e[0] != '1' || fd < 0 || size < 8)
+      return;
+
+   size_t map_size = size < 4096 ? (size_t)size : 4096;
+   bool sync_started = false;
+   struct dma_buf_sync sync = {
+      /* The bridge writes through a CPU mapping before exporting this fd.
+       * Use a write transaction here so cached lines are committed for a
+       * Vulkan/KGSL importer; READ-only sync does not promise that. */
+      .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE,
+   };
+   if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == 0) {
+      sync_started = true;
+   } else if (errno != ENOTTY && errno != EOPNOTSUPP && errno != ENOSYS) {
+      fprintf(stderr, "tva-export probe plane=%d sync start failed errno=%d\n",
+              plane, errno);
+      return;
+   }
+
+   void *map = mmap(NULL, map_size, PROT_READ, MAP_SHARED, fd, 0);
+   if (map == MAP_FAILED) {
+      fprintf(stderr, "tva-export probe plane=%d mmap failed errno=%d\n",
+              plane, errno);
+      if (sync_started) {
+         sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+         ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+      }
+      return;
+   }
+   const unsigned char *p = map;
+   fprintf(stderr, "tva-export probe plane=%d bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+           plane, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+   munmap(map, map_size);
+   if (sync_started) {
+      sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+      if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) < 0)
+         fprintf(stderr, "tva-export probe plane=%d sync end failed errno=%d\n",
+                 plane, errno);
+   }
+}
+#endif
 
 #ifdef _WIN32
 #include "frontend/winsys_handle.h"
@@ -64,40 +161,42 @@ vlVaCreateSurfaces(VADriverContextP ctx, int width, int height, int format,
                               NULL, 0);
 }
 
-static void
-vlVaRemoveDpbSurface(vlVaSurface *surf, VASurfaceID id)
+void
+vlVaDestroySurface(vlVaDriver *drv, vlVaSurface *surf)
 {
-   assert(surf->ctx->templat.entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE);
+   if (!surf)
+      return;
 
-   switch (u_reduce_video_profile(surf->ctx->templat.profile)) {
-   case PIPE_VIDEO_FORMAT_MPEG4_AVC:
-      for (unsigned i = 0; i < surf->ctx->desc.h264enc.dpb_size; i++) {
-         if (surf->ctx->desc.h264enc.dpb[i].id == id) {
-            memset(&surf->ctx->desc.h264enc.dpb[i], 0, sizeof(surf->ctx->desc.h264enc.dpb[i]));
-            break;
-         }
+   /* Imported PRIME surfaces may retain a producer association until the
+    * compositor destroys them.  Clear reverse links before releasing the
+    * producer object so a later VPP submission cannot dereference it. */
+   if (drv && drv->surfaces) {
+      set_foreach(drv->surfaces, entry) {
+         vlVaSurface *other = (vlVaSurface *)entry->key;
+         if (other && other != surf && other->sync_surface == surf)
+            other->sync_surface = NULL;
       }
-      break;
-   case PIPE_VIDEO_FORMAT_HEVC:
-      for (unsigned i = 0; i < surf->ctx->desc.h265enc.dpb_size; i++) {
-         if (surf->ctx->desc.h265enc.dpb[i].id == id) {
-            memset(&surf->ctx->desc.h265enc.dpb[i], 0, sizeof(surf->ctx->desc.h265enc.dpb[i]));
-            break;
-         }
-      }
-      break;
-   case PIPE_VIDEO_FORMAT_AV1:
-      for (unsigned i = 0; i < surf->ctx->desc.av1enc.dpb_size; i++) {
-         if (surf->ctx->desc.av1enc.dpb[i].id == id) {
-            memset(&surf->ctx->desc.av1enc.dpb[i], 0, sizeof(surf->ctx->desc.av1enc.dpb[i]));
-            break;
-         }
-      }
-      break;
-   default:
-      assert(false);
-      break;
+      _mesa_set_remove_key(drv->surfaces, surf);
    }
+
+   if (surf->pipe_fence)
+      drv->pipe->screen->fence_reference(drv->pipe->screen, &surf->pipe_fence, NULL);
+   if (surf->fence) {
+      assert(surf->codec && surf->codec->destroy_fence);
+      if (surf->codec && surf->codec->destroy_fence)
+         surf->codec->destroy_fence(surf->codec, surf->fence);
+   }
+   pipe_video_codec_reference(&surf->codec, NULL);
+   if (surf->buffer)
+      surf->buffer->destroy(surf->buffer);
+   if (surf->dpb_id)
+      *surf->dpb_id = 0;
+   if (surf->dpb_buffer)
+      *surf->dpb_buffer = NULL;
+   if (surf->coded_buf)
+      surf->coded_buf->coded_surf = NULL;
+   util_dynarray_fini(&surf->subpics);
+   FREE(surf);
 }
 
 VAStatus
@@ -117,22 +216,7 @@ vlVaDestroySurfaces(VADriverContextP ctx, VASurfaceID *surface_list, int num_sur
          mtx_unlock(&drv->mutex);
          return VA_STATUS_ERROR_INVALID_SURFACE;
       }
-      if (surf->buffer)
-         surf->buffer->destroy(surf->buffer);
-      if (surf->pipe_fence)
-         drv->pipe->screen->fence_reference(drv->pipe->screen, &surf->pipe_fence, NULL);
-      if (surf->ctx) {
-         assert(_mesa_set_search(surf->ctx->surfaces, surf));
-         _mesa_set_remove_key(surf->ctx->surfaces, surf);
-         if (surf->fence && surf->ctx->decoder && surf->ctx->decoder->destroy_fence)
-            surf->ctx->decoder->destroy_fence(surf->ctx->decoder, surf->fence);
-         if (surf->is_dpb)
-            vlVaRemoveDpbSurface(surf, surface_list[i]);
-      }
-      if (surf->coded_buf)
-         surf->coded_buf->coded_surf = NULL;
-      util_dynarray_fini(&surf->subpics);
-      FREE(surf);
+      vlVaDestroySurface(drv, surf);
       handle_table_remove(drv->htab, surface_list[i]);
    }
    mtx_unlock(&drv->mutex);
@@ -140,13 +224,80 @@ vlVaDestroySurfaces(VADriverContextP ctx, VASurfaceID *surface_list, int num_sur
    return VA_STATUS_SUCCESS;
 }
 
+VAStatus
+vlVaSyncSurfaceObjectLocked(vlVaDriver *drv, vlVaSurface *surf,
+                            uint64_t timeout_ns)
+{
+   struct pipe_video_codec *codec;
+   struct pipe_fence_handle *fence;
+
+   if (!drv || !surf)
+      return VA_STATUS_ERROR_INVALID_SURFACE;
+
+   /* A PRIME-imported VPP source has no VA context of its own.  If it was
+    * created from a decoder export, wait for that producer before examining
+    * the imported resource. */
+   if (surf->sync_surface && surf->sync_surface != surf &&
+       surf->prime_fence && surf->sync_surface->fence == surf->prime_fence) {
+      VAStatus sync_status = vlVaSyncSurfaceObjectLocked(
+         drv, surf->sync_surface, timeout_ns);
+      if (sync_status != VA_STATUS_SUCCESS)
+         return sync_status;
+   }
+
+   if (surf->coded_buf) {
+      codec = surf->coded_buf->codec;
+      fence = surf->coded_buf->fence;
+   } else {
+      codec = surf->codec;
+      fence = surf->fence;
+   }
+
+   if (vl_va_export_debug_enabled())
+      fprintf(stderr, "tva-export sync inspect surf=%p codec=%p fence=%p coded=%p pipe=%p\n",
+              (void *)surf, (void *)codec, (void *)fence,
+              (void *)surf->coded_buf, (void *)surf->pipe_fence);
+
+   if (surf->pipe_fence) {
+      struct pipe_screen *pscreen = drv->pipe->screen;
+      TVA_EXPORT_LOG("sync pipe fence=%p timeout=%" PRIu64 "\n",
+                     (void *)surf->pipe_fence, timeout_ns);
+      if (!pscreen->fence_finish(pscreen, NULL, surf->pipe_fence, timeout_ns)) {
+         TVA_EXPORT_LOG("sync pipe fence timed out\n");
+         return VA_STATUS_ERROR_TIMEDOUT;
+      }
+      pscreen->fence_reference(pscreen, &surf->pipe_fence, NULL);
+   }
+
+   /* No outstanding operation: nothing to do. */
+   if (!fence) {
+      TVA_EXPORT_LOG("sync no decoder fence\n");
+      return VA_STATUS_SUCCESS;
+   }
+
+   if (!codec || !codec->fence_wait) {
+      TVA_EXPORT_LOG("sync invalid codec=%p\n", (void *)codec);
+      return VA_STATUS_ERROR_INVALID_CONTEXT;
+   }
+
+   /* Retain the codec while drv->mutex is released for the blocking wait.
+    * Surfaces now own codec references independently of their VA context,
+    * which may be destroyed by another thread during this callback. */
+   struct pipe_video_codec *tmp_codec = NULL;
+   pipe_video_codec_reference(&tmp_codec, codec);
+   mtx_unlock(&drv->mutex);
+   int ret = tmp_codec->fence_wait(tmp_codec, fence, timeout_ns);
+   TVA_EXPORT_LOG("sync decoder fence=%p result=%d\n", (void *)fence, ret);
+   mtx_lock(&drv->mutex);
+   pipe_video_codec_reference(&tmp_codec, NULL);
+   return ret ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_TIMEDOUT;
+}
+
 static VAStatus
 _vlVaSyncSurface(VADriverContextP ctx, VASurfaceID render_target, uint64_t timeout_ns)
 {
    vlVaDriver *drv;
-   vlVaContext *context;
    vlVaSurface *surf;
-   struct pipe_fence_handle *fence;
 
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -162,39 +313,18 @@ _vlVaSyncSurface(VADriverContextP ctx, VASurfaceID render_target, uint64_t timeo
       return VA_STATUS_ERROR_INVALID_SURFACE;
    }
 
-   if (surf->coded_buf) {
-      context = surf->coded_buf->ctx;
-      fence = surf->coded_buf->fence;
-   } else {
-      context = surf->ctx;
-      fence = surf->fence;
-   }
-
-   if (surf->pipe_fence) {
-      struct pipe_screen *pscreen = drv->pipe->screen;
-      if (!pscreen->fence_finish(pscreen, NULL, surf->pipe_fence, timeout_ns)) {
-         mtx_unlock(&drv->mutex);
-         return VA_STATUS_ERROR_TIMEDOUT;
-      }
-      pscreen->fence_reference(pscreen, &surf->pipe_fence, NULL);
-   }
-
-   /* No outstanding operation: nothing to do. */
-   if (!fence) {
+   /* Some Chromium paths call vaSyncSurface before they have submitted the
+    * next AV1 temporal unit.  The bridge's reader thread cannot receive that
+    * first output until the pipeline is allowed to advance; defer the actual
+    * producer wait to VPP when this diagnostic override is enabled. */
+   if (vlVaSurfaceNoWait()) {
       mtx_unlock(&drv->mutex);
       return VA_STATUS_SUCCESS;
    }
 
-   if (!context || !context->decoder) {
-      mtx_unlock(&drv->mutex);
-      return VA_STATUS_ERROR_INVALID_CONTEXT;
-   }
-
-   mtx_lock(&context->mutex);
+   VAStatus ret = vlVaSyncSurfaceObjectLocked(drv, surf, timeout_ns);
    mtx_unlock(&drv->mutex);
-   int ret = context->decoder->fence_wait(context->decoder, fence, timeout_ns);
-   mtx_unlock(&context->mutex);
-   return ret ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_TIMEDOUT;
+   return ret;
 }
 
 VAStatus
@@ -281,6 +411,10 @@ vlVaQuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config_id,
    struct pipe_screen *pscreen;
    int i;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: query surface attrs config=%u list=%p count=%u\n",
+              config_id, (void *)attrib_list, num_attribs ? *num_attribs : 0);
+
    if (config_id == VA_INVALID_ID)
       return VA_STATUS_ERROR_INVALID_CONFIG;
 
@@ -289,6 +423,8 @@ vlVaQuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config_id,
 
    if (!attrib_list) {
       *num_attribs = VL_VA_MAX_IMAGE_FORMATS + VASurfaceAttribCount;
+      if (vl_va_log_enabled())
+         fprintf(stderr, "tva-va: query surface attrs count=%u\n", *num_attribs);
       return VA_STATUS_SUCCESS;
    }
 
@@ -339,6 +475,10 @@ vlVaQuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config_id,
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_UYVY, attribs, &i);
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_YUYV, attribs, &i);
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_Y8_U8_V8_440_UNORM, attribs, &i);
+   vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_NV16, attribs, &i);
+
+   /* VA_RT_FORMAT_YUV422_10 */
+   vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_P210, attribs, &i);
 
    /* VA_RT_FORMAT_YUV444 */
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_Y8_U8_V8_444_UNORM, attribs, &i);
@@ -467,12 +607,17 @@ vlVaQuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config_id,
    if (i > *num_attribs) {
       *num_attribs = i;
       FREE(attribs);
+      if (vl_va_log_enabled())
+         fprintf(stderr, "tva-va: query surface attrs too small need=%d\n", i);
       return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
    }
 
    *num_attribs = i;
    memcpy(attrib_list, attribs, i * sizeof(VASurfaceAttrib));
    FREE(attribs);
+
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: query surface attrs success count=%d\n", i);
 
    return VA_STATUS_SUCCESS;
 }
@@ -515,6 +660,8 @@ surface_from_external_memory(VADriverContextP ctx, vlVaSurface *surface,
    res_templ.depth0 = 1;
    res_templ.array_size = 1;
    res_templ.bind = PIPE_BIND_SAMPLER_VIEW;
+   if (!util_format_is_yuv(templat->buffer_format))
+      res_templ.bind |= PIPE_BIND_RENDER_TARGET;
    res_templ.usage = PIPE_USAGE_DEFAULT;
 
    memset(&whandle, 0, sizeof(struct winsys_handle));
@@ -566,6 +713,91 @@ fail:
    return result;
 }
 
+vlVaSurface *
+surface_find_prime_producer_for_surface(vlVaDriver *drv,
+                                        vlVaSurface *import_surface)
+{
+   struct pipe_screen *pscreen = drv && drv->vscreen ?
+      drv->vscreen->pscreen : NULL;
+   struct pipe_surface *import_surfaces;
+
+   if (!drv || !pscreen || !drv->surfaces || !import_surface ||
+       !import_surface->buffer)
+      return NULL;
+
+   import_surfaces = import_surface->buffer->get_surfaces(import_surface->buffer);
+   if (!import_surfaces)
+      return NULL;
+
+   /* PRoot does not reliably implement os_same_file_description for
+    * dma-bufs.  Duplicated dma-buf descriptors still share device/inode. */
+   for (unsigned import_plane = 0; import_plane < VL_MAX_SURFACES;
+        import_plane++) {
+      struct pipe_resource *import_resource = import_surfaces[import_plane].texture;
+      if (!import_resource)
+         continue;
+
+      struct winsys_handle import_handle;
+      memset(&import_handle, 0, sizeof(import_handle));
+      import_handle.type = WINSYS_HANDLE_TYPE_FD;
+      if (!pscreen->resource_get_handle(pscreen, drv->pipe, import_resource,
+                                        &import_handle, 0))
+         continue;
+
+      struct stat import_stat;
+      bool import_stat_valid = fstat(import_handle.handle, &import_stat) == 0;
+
+      set_foreach(drv->surfaces, entry) {
+         vlVaSurface *candidate = (vlVaSurface *)entry->key;
+         if (!candidate || candidate == import_surface ||
+             !candidate->buffer)
+            continue;
+
+         struct pipe_surface *candidate_surfaces =
+            candidate->buffer->get_surfaces(candidate->buffer);
+         if (!candidate_surfaces)
+            continue;
+
+         for (unsigned candidate_plane = 0; candidate_plane < VL_MAX_SURFACES;
+              candidate_plane++) {
+            struct pipe_resource *candidate_resource =
+               candidate_surfaces[candidate_plane].texture;
+            if (!candidate_resource)
+               continue;
+
+            struct winsys_handle candidate_handle;
+            memset(&candidate_handle, 0, sizeof(candidate_handle));
+            candidate_handle.type = WINSYS_HANDLE_TYPE_FD;
+            if (!pscreen->resource_get_handle(pscreen, drv->pipe,
+                                              candidate_resource,
+                                              &candidate_handle, 0))
+               continue;
+
+            struct stat candidate_stat;
+            bool match = import_stat_valid &&
+                         fstat(candidate_handle.handle, &candidate_stat) == 0 &&
+                         import_stat.st_dev == candidate_stat.st_dev &&
+                         import_stat.st_ino == candidate_stat.st_ino;
+            close(candidate_handle.handle);
+            if (match) {
+               close(import_handle.handle);
+               if (getenv("DMD_VA_PROBE"))
+                  fprintf(stderr, "tva-va: prime producer matched import=%p "
+                          "producer=%p plane=%u fence=%p codec=%p\n",
+                          (void *)import_surface, (void *)candidate,
+                          candidate_plane, (void *)candidate->fence,
+                          (void *)candidate->codec);
+               return candidate;
+            }
+         }
+      }
+
+      close(import_handle.handle);
+   }
+
+   return NULL;
+}
+
 static VAStatus
 surface_from_prime(VADriverContextP ctx, vlVaSurface *surface,
                    VADRMPRIMESurfaceDescriptor *desc, int mem_type,
@@ -583,6 +815,30 @@ surface_from_prime(VADriverContextP ctx, vlVaSurface *surface,
    num_format_planes = util_format_get_num_planes(templat->buffer_format);
    pscreen = VL_VA_PSCREEN(ctx);
    drv = VL_VA_DRIVER(ctx);
+
+   if (getenv("DMD_VA_PROBE")) {
+      fprintf(stderr, "tva-va: import prime surface=%p type=%#x desc=%p "
+              "fourcc=%#x size=%ux%u objects=%u layers=%u\n",
+              (void *)surface, mem_type, (void *)desc,
+              desc ? desc->fourcc : 0, desc ? desc->width : 0,
+              desc ? desc->height : 0, desc ? desc->num_objects : 0,
+              desc ? desc->num_layers : 0);
+      if (desc) {
+         for (unsigned i = 0; i < desc->num_objects; i++)
+            fprintf(stderr, "tva-va: import prime object[%u] fd=%d size=%u mod=%#llx\n",
+                    i, desc->objects[i].fd, desc->objects[i].size,
+                    (unsigned long long)desc->objects[i].drm_format_modifier);
+         for (unsigned i = 0; i < desc->num_layers; i++) {
+            fprintf(stderr, "tva-va: import prime layer[%u] fmt=%#x planes=%u\n",
+                    i, desc->layers[i].drm_format, desc->layers[i].num_planes);
+            for (unsigned j = 0; j < desc->layers[i].num_planes; j++)
+               fprintf(stderr, "tva-va: import prime layer[%u].plane[%u] obj=%u "
+                       "pitch=%u offset=%u\n", i, j,
+                       desc->layers[i].object_index[j],
+                       desc->layers[i].pitch[j], desc->layers[i].offset[j]);
+         }
+      }
+   }
 
    if (!desc || desc->num_layers >= 4 ||desc->num_objects == 0)
       return VA_STATUS_ERROR_INVALID_PARAMETER;
@@ -627,6 +883,8 @@ surface_from_prime(VADriverContextP ctx, vlVaSurface *surface,
    res_templ.depth0 = 1;
    res_templ.array_size = 1;
    res_templ.bind = PIPE_BIND_SAMPLER_VIEW;
+   if (!util_format_is_yuv(templat->buffer_format))
+      res_templ.bind |= PIPE_BIND_RENDER_TARGET;
    res_templ.usage = PIPE_USAGE_DEFAULT;
    res_templ.format = templat->buffer_format;
 
@@ -682,10 +940,17 @@ surface_from_prime(VADriverContextP ctx, vlVaSurface *surface,
    }
 
    surface->buffer->contiguous_planes = true;
+   surface->is_prime_import = true;
    for (uint32_t i = 1; i < desc->num_objects; i++) {
       if (os_same_file_description(desc->objects[0].fd, desc->objects[i].fd) != 0)
          surface->buffer->contiguous_planes = false;
    }
+
+   surface->sync_surface = surface_find_prime_producer_for_surface(drv, surface);
+   surface->prime_fence = surface->sync_surface ? surface->sync_surface->fence : NULL;
+   if (getenv("DMD_VA_PROBE"))
+      fprintf(stderr, "tva-va: prime import producer=%p fence=%p\n",
+              (void *)surface->sync_surface, (void *)surface->prime_fence);
 
    return VA_STATUS_SUCCESS;
 
@@ -738,25 +1003,46 @@ fail:
 
 VAStatus
 vlVaHandleSurfaceAllocate(vlVaDriver *drv, vlVaSurface *surface,
-                          struct pipe_video_buffer *templat,
                           const uint64_t *modifiers,
-                          unsigned int modifiers_count)
+                          unsigned modifiers_count)
 {
    struct pipe_surface *surfaces;
    unsigned i;
+
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: allocate surface=%p format=%d size=%ux%u modifiers=%u\n",
+              (void *)surface,
+              surface ? surface->templat.buffer_format : -1,
+              surface ? surface->templat.width : 0,
+              surface ? surface->templat.height : 0,
+              modifiers_count);
 
    if (modifiers_count > 0) {
       if (!drv->pipe->create_video_buffer_with_modifiers)
          return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
       surface->buffer =
-         drv->pipe->create_video_buffer_with_modifiers(drv->pipe, templat,
+         drv->pipe->create_video_buffer_with_modifiers(drv->pipe, &surface->templat,
                                                        modifiers,
                                                        modifiers_count);
    } else {
-      surface->buffer = drv->pipe->create_video_buffer(drv->pipe, templat);
+      surface->buffer = drv->pipe->create_video_buffer(drv->pipe, &surface->templat);
    }
    if (!surface->buffer)
+   {
+      fprintf(stderr, "tva-va: surface allocation failed\n");
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   }
+
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: surface allocation ready buffer=%p\n",
+              (void *)surface->buffer);
+
+   /* The termux-va bridge fills every plane before exporting a decoded
+    * surface.  Avoid submitting the generic Gallium clear for these linear
+    * resources: the clear fence can otherwise serialize the independent
+    * KGSL Gallium and Vulkan queues before the first decoded frame. */
+   if (vl_va_bridge_skip_clear())
+      return VA_STATUS_SUCCESS;
 
    if (drv->pipe->screen->get_video_param(drv->pipe->screen,
                                           PIPE_VIDEO_PROFILE_UNKNOWN,
@@ -795,7 +1081,9 @@ vlVaGetSurfaceBuffer(vlVaDriver *drv, vlVaSurface *surface)
       return NULL;
    if (surface->buffer)
       return surface->buffer;
-   vlVaHandleSurfaceAllocate(drv, surface, &surface->templat, NULL, 0);
+   vlVaHandleSurfaceAllocate(drv, surface, NULL, 0);
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: get surface buffer=%p\n", (void *)surface->buffer);
    return surface->buffer;
 }
 
@@ -804,28 +1092,6 @@ vlVaSurfaceFlush(vlVaDriver *drv, vlVaSurface *surf)
 {
    drv->pipe->flush(drv->pipe, &surf->pipe_fence,
                     drv->has_external_handles ? 0 : PIPE_FLUSH_ASYNC);
-}
-
-static void
-vlVaSwitchToProtectedContext(vlVaDriver *drv)
-{
-   if (drv->pipe2)
-      return;
-
-   /* For now the context only needs to have graphics */
-   struct pipe_context *ctx = pipe_create_multimedia_context(drv->pipe->screen, false);
-   if (!ctx)
-      return;
-
-   drv->pipe2 = drv->pipe;
-   drv->pipe = ctx;
-
-   if (drv->cstate.pipe) {
-      vl_compositor_cleanup_state(&drv->cstate);
-      vl_compositor_cleanup(&drv->compositor);
-      vl_compositor_init(&drv->compositor, drv->pipe, false);
-      vl_compositor_init_state(&drv->cstate, drv->pipe);
-   }
 }
 
 static int
@@ -840,6 +1106,8 @@ rt_format_to_fourcc(uint32_t format)
       return VA_FOURCC_P012;
    case VA_RT_FORMAT_YUV422:
       return VA_FOURCC_YUY2;
+   case VA_RT_FORMAT_YUV422_10:
+      return VA_FOURCC('P','2','1','0');
    case VA_RT_FORMAT_YUV444:
       return VA_FOURCC_444P;
    case VA_RT_FORMAT_YUV400:
@@ -885,6 +1153,10 @@ vlVaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
    if (!ctx)
       return VA_STATUS_ERROR_INVALID_CONTEXT;
 
+   if (vl_va_log_enabled())
+      fprintf(stderr, "tva-va: create surfaces format=%#x size=%ux%u count=%u attrs=%u\n",
+              format, width, height, num_surfaces, num_attribs);
+
    if (!(width && height))
       return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
 
@@ -907,9 +1179,6 @@ vlVaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
 
    protected = format & VA_RT_FORMAT_PROTECTED;
    format &= ~VA_RT_FORMAT_PROTECTED;
-
-   if (protected)
-      vlVaSwitchToProtectedContext(drv);
 
    expected_fourcc = rt_format_to_fourcc(format);
    if (!expected_fourcc)
@@ -981,6 +1250,13 @@ vlVaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
       default:
          return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
       }
+   }
+
+   if (getenv("DMD_VA_PROBE")) {
+      fprintf(stderr, "tva-va: surface attrs resolved type=%#x expected=%#x "
+              "prime=%p ext=%p modifiers=%u bind=%#x\n", memory_type,
+              expected_fourcc, (void *)prime_desc, (void *)memory_attribute,
+              modifiers_count, templat.bind);
    }
 
    switch (memory_type) {
@@ -1059,8 +1335,7 @@ vlVaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
             surf->templat.bind = PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
 
          if (modifiers) {
-            vaStatus = vlVaHandleSurfaceAllocate(drv, surf, &surf->templat, modifiers,
-                                                 modifiers_count);
+            vaStatus = vlVaHandleSurfaceAllocate(drv, surf, modifiers, modifiers_count);
             if (vaStatus != VA_STATUS_SUCCESS)
                goto free_surf;
          } /* Delayed allocation from vlVaGetSurfaceBuffer otherwise */
@@ -1097,6 +1372,7 @@ vlVaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
          vaStatus = VA_STATUS_ERROR_ALLOCATION_FAILED;
          goto destroy_surf;
       }
+      _mesa_set_add(drv->surfaces, surf);
    }
 
    if (memory_type != VA_SURFACE_ATTRIB_MEM_TYPE_VA)
@@ -1152,10 +1428,14 @@ static uint32_t pipe_format_to_drm_format(enum pipe_format format)
       return DRM_FORMAT_XBGR2101010;
    case PIPE_FORMAT_NV12:
       return DRM_FORMAT_NV12;
+   case PIPE_FORMAT_NV16:
+      return DRM_FORMAT_NV16;
    case PIPE_FORMAT_P010:
       return DRM_FORMAT_P010;
    case PIPE_FORMAT_P012:
       return DRM_FORMAT_P012;
+   case PIPE_FORMAT_P210:
+      return DRM_FORMAT_P210;
    case PIPE_FORMAT_YUYV:
    case PIPE_FORMAT_R8G8_R8B8_UNORM:
       return DRM_FORMAT_YUYV;
@@ -1196,11 +1476,25 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
 
    drv    = VL_VA_DRIVER(ctx);
    screen = VL_VA_PSCREEN(ctx);
+
+   /* VA clients such as FFmpeg export surfaces before importing them into
+    * another API.  Make the bridge's staged frame copy visible before a
+    * read-capable DMA-BUF export; WRITE_ONLY exports are destinations. */
+   if (!(flags & VA_EXPORT_SURFACE_WRITE_ONLY) && !vl_va_export_no_wait()) {
+      ret = _vlVaSyncSurface(ctx, surface_id, VA_TIMEOUT_INFINITE);
+      if (ret != VA_STATUS_SUCCESS)
+         return ret;
+   }
+
    mtx_lock(&drv->mutex);
 
    surf = handle_table_get(drv->htab, surface_id);
+   if (!surf) {
+      mtx_unlock(&drv->mutex);
+      return VA_STATUS_ERROR_INVALID_SURFACE;
+   }
    vlVaGetSurfaceBuffer(drv, surf);
-   if (!surf || !surf->buffer) {
+   if (!surf->buffer) {
       mtx_unlock(&drv->mutex);
       return VA_STATUS_ERROR_INVALID_SURFACE;
    }
@@ -1211,6 +1505,12 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
    }
 
    surfaces = surf->buffer->get_surfaces(surf->buffer);
+
+   if (vl_va_export_debug_enabled())
+      fprintf(stderr, "tva-export surface=%#x format=%d size=%ux%u flags=%#x mem=%#x p0=%p p1=%p\n",
+              surface_id, surf->buffer->buffer_format, surf->templat.width,
+              surf->templat.height, flags, mem_type,
+              surfaces[0].texture, surfaces[1].texture);
 
    usage = 0;
    if (flags & VA_EXPORT_SURFACE_WRITE_ONLY)
@@ -1244,8 +1544,6 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
    desc->height = surf->templat.height;
    desc->num_objects = 0;
 
-   bool supports_contiguous_planes = screen->resource_get_param && surf->buffer->contiguous_planes;
-
    for (p = 0; p < ARRAY_SIZE(desc->objects); p++) {
       struct winsys_handle whandle;
       struct pipe_resource *resource;
@@ -1262,20 +1560,34 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
          goto fail;
       }
 
-      /* If the driver stores all planes contiguously in memory, only one
-       * handle needs to be exported. resource_get_param is used to obtain
-       * pitch and offset for each layer. */
-      if (!desc->num_objects || !supports_contiguous_planes) {
-         memset(&whandle, 0, sizeof(whandle));
-         whandle.type = WINSYS_HANDLE_TYPE_FD;
+      memset(&whandle, 0, sizeof(whandle));
+      whandle.type = WINSYS_HANDLE_TYPE_FD;
 
-         if (!screen->resource_get_handle(screen, drv->pipe, resource,
-                                          &whandle, usage)) {
-            ret = VA_STATUS_ERROR_INVALID_SURFACE;
-            goto fail;
-         }
+      if (!screen->resource_get_handle(screen, drv->pipe, resource,
+                                       &whandle, usage)) {
+         if (vl_va_export_debug_enabled())
+            fprintf(stderr, "tva-export resource_get_handle failed plane=%d res=%p\n",
+                    p, (void *)resource);
+         ret = VA_STATUS_ERROR_INVALID_SURFACE;
+         goto fail;
+      }
 
+      if (vl_va_export_debug_enabled())
+         fprintf(stderr, "tva-export plane=%d fd=%d stride=%u offset=%u size=%" PRIu64 " mod=%#" PRIx64 " fmt=%#x\n",
+                 p, whandle.handle, whandle.stride, whandle.offset,
+                 whandle.size, whandle.modifier, drm_format);
+      vl_va_export_probe_fd(whandle.handle, whandle.size, p);
+
+      /* If this plane shares storage with previous one, we can reuse
+       * the existing object (fd) instead of adding new one.
+       */
+      bool same_object = desc->num_objects &&
+          (surf->buffer->contiguous_planes ||
+           os_same_file_description(desc->objects[desc->num_objects - 1].fd,
+                                    whandle.handle) == 0);
+      if (!same_object) {
          desc->objects[desc->num_objects].fd = (int) whandle.handle;
+
          /* As per VADRMPRIMESurfaceDescriptor documentation, size must be the
          * "Total size of this object (may include regions which are not part
          * of the surface)."" */
@@ -1283,52 +1595,20 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
          desc->objects[desc->num_objects].drm_format_modifier = whandle.modifier;
 
          desc->num_objects++;
+      } else {
+         close(whandle.handle);
       }
 
       if (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS) {
          desc->layers[0].object_index[p] = desc->num_objects - 1;
-
-         if (supports_contiguous_planes) {
-            uint64_t value;
-            if (!screen->resource_get_param(screen, drv->pipe, resource, 0, 0, 0,
-                                            PIPE_RESOURCE_PARAM_STRIDE, 0, &value)) {
-               ret = VA_STATUS_ERROR_INVALID_SURFACE;
-               goto fail;
-            }
-            desc->layers[0].pitch[p] = value;
-            if (!screen->resource_get_param(screen, drv->pipe, resource, 0, 0, 0,
-                                            PIPE_RESOURCE_PARAM_OFFSET, 0, &value)) {
-               ret = VA_STATUS_ERROR_INVALID_SURFACE;
-               goto fail;
-            }
-            desc->layers[0].offset[p] = value;
-         } else {
-            desc->layers[0].pitch[p] = whandle.stride;
-            desc->layers[0].offset[p] = whandle.offset;
-         }
+         desc->layers[0].pitch[p] = whandle.stride;
+         desc->layers[0].offset[p] = whandle.offset;
       } else {
-         desc->layers[p].drm_format      = drm_format;
-         desc->layers[p].num_planes      = 1;
+         desc->layers[p].drm_format = drm_format;
+         desc->layers[p].num_planes = 1;
          desc->layers[p].object_index[0] = desc->num_objects - 1;
-
-         if (supports_contiguous_planes) {
-            uint64_t value;
-            if (!screen->resource_get_param(screen, drv->pipe, resource, 0, 0, 0,
-                                            PIPE_RESOURCE_PARAM_STRIDE, 0, &value)) {
-               ret = VA_STATUS_ERROR_INVALID_SURFACE;
-               goto fail;
-            }
-            desc->layers[p].pitch[0] = value;
-            if (!screen->resource_get_param(screen, drv->pipe, resource, 0, 0, 0,
-                                            PIPE_RESOURCE_PARAM_OFFSET, 0, &value)) {
-               ret = VA_STATUS_ERROR_INVALID_SURFACE;
-               goto fail;
-            }
-            desc->layers[p].offset[0] = value;
-         } else {
-            desc->layers[p].pitch[0] = whandle.stride;
-            desc->layers[p].offset[0] = whandle.offset;
-         }
+         desc->layers[p].pitch[0] = whandle.stride;
+         desc->layers[p].offset[0] = whandle.offset;
       }
    }
 
@@ -1364,6 +1644,11 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
    return VA_STATUS_SUCCESS;
 
 fail:
+#ifndef _WIN32
+   if (vl_va_export_debug_enabled())
+      fprintf(stderr, "tva-export failed surface=%#x status=%#x objects=%u\n",
+              surface_id, ret, desc->num_objects);
+#endif
 #ifndef _WIN32
    for (i = 0; i < desc->num_objects; i++)
       close(desc->objects[i].fd);

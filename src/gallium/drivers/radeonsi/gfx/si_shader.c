@@ -217,13 +217,11 @@ unsigned si_calculate_needed_lds_size(enum amd_gfx_level gfx_level, struct si_sh
 unsigned si_shader_encode_vgprs(struct si_shader *shader)
 {
    struct radeon_info *info = &shader->selector->screen->info;
-   unsigned encode_granularity = !info->has_graphics && info->family >= CHIP_MI200 ? 8 : 4;
-
    assert(info->gfx_level >= GFX10 || shader->wave_size == 64);
-   if (shader->wave_size == 32)
-      encode_granularity *= 2;
 
-   return shader->config.num_vgprs / encode_granularity - 1;
+   return DIV_ROUND_UP(shader->config.num_vgprs,
+                       (info->compiler_info.wave64_vgpr_encode_granularity *
+                        (shader->wave_size == 32 ? 2 : 1))) - 1;
 }
 
 unsigned si_shader_encode_sgprs(struct si_shader *shader)
@@ -681,9 +679,9 @@ static void si_preprocess_nir(struct si_nir_shader_ctx *ctx)
    NIR_PASS(progress, nir, si_nir_lower_intrinsics_early);
 
    if (nir->info.stage == MESA_SHADER_TASK) {
-      NIR_PASS(progress, nir, ac_nir_lower_task_outputs_to_mem, false);
+      NIR_PASS(progress, nir, ac_nir_lower_task_outputs_to_mem, false, sel->screen->info.gfx_level);
    } else if (nir->info.stage == MESA_SHADER_MESH) {
-      NIR_PASS(progress, nir, ac_nir_lower_mesh_inputs_to_mem, true);
+      NIR_PASS(progress, nir, ac_nir_lower_mesh_inputs_to_mem, true, sel->screen->info.gfx_level);
    }
 
    if (mesa_shader_stage_is_compute(nir->info.stage)) {
@@ -860,9 +858,12 @@ static void si_preprocess_nir(struct si_nir_shader_ctx *ctx)
          /* This eliminates system values and unused shader output components. */
          ac_nir_lower_ps_early_options early_options = {
             .msaa_disabled = msaa_disabled,
+            .vrs_disabled = !sel->screen->options.vrs2x2 || sample_shading,
+            .custom_sample_locations_disabled = true,
             .load_sample_positions_always_loads_current_ones = true,
             .force_front_face = key->ps.opt.force_front_face_input,
             .sample_shading = sample_shading,
+            .lower_sample_pos = true,
 
             .fbfetch_is_1D = key->ps.mono.fbfetch_is_1D,
             .fbfetch_layered = key->ps.mono.fbfetch_layered,
@@ -871,10 +872,11 @@ static void si_preprocess_nir(struct si_nir_shader_ctx *ctx)
                                    !(sel->screen->debug_flags & DBG(NO_FMASK)),
 
             .clamp_color = key->ps.part.epilog.clamp_color,
-            .alpha_test_alpha_to_one = key->ps.part.epilog.alpha_to_one,
+            .alpha_to_one = key->ps.part.epilog.alpha_to_one,
             .alpha_func = key->ps.part.epilog.alpha_func,
             .keep_alpha_for_mrtz = key->ps.part.epilog.alpha_to_coverage_via_mrtz,
-            .spi_shader_col_format_hint = key->ps.part.epilog.spi_shader_col_format,
+            .color_mask = ac_get_cb_shader_mask(key->ps.part.epilog.spi_shader_col_format),
+            .color_no_signed_zero = ~0,
             .kill_z = key->ps.part.epilog.kill_z,
             .kill_stencil = key->ps.part.epilog.kill_stencil,
             .kill_samplemask = key->ps.part.epilog.kill_samplemask,
@@ -888,7 +890,7 @@ static void si_preprocess_nir(struct si_nir_shader_ctx *ctx)
           * MSAA overrasterization over a single-sample color buffer.
           */
          if (key->ps.mono.poly_line_smoothing)
-            NIR_PASS(progress, nir, nir_lower_poly_line_smooth, SI_NUM_SMOOTH_AA_SAMPLES);
+            NIR_PASS(progress, nir, nir_lower_poly_line_smooth, true, SI_NUM_SMOOTH_AA_SAMPLES);
 
          /* This adds discard. */
          if (key->ps.part.prolog.poly_stipple)
@@ -905,10 +907,14 @@ static void si_preprocess_nir(struct si_nir_shader_ctx *ctx)
          NIR_PASS(progress, nir, ac_nir_lower_sample_mask_in, &lower_sample_mask_in_options);
 
          ac_nir_lower_ps_early_options early_options = {
+            .vrs_disabled = !sel->screen->options.vrs2x2 || nir->info.fs.uses_sample_shading,
+            .custom_sample_locations_disabled = true,
             .sample_shading = nir->info.fs.uses_sample_shading,
+            .lower_sample_pos = true,
             .lower_color_inputs_to_load_color01 = true,
             .alpha_func = COMPARE_FUNC_ALWAYS,
-            .spi_shader_col_format_hint = ~0,
+            .color_mask = ~0,
+            .color_no_signed_zero = ~0,
          };
          NIR_PASS(progress, nir, ac_nir_lower_ps_early, &early_options);
       }
@@ -976,7 +982,6 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
 
    NIR_PASS(progress, nir, ac_nir_lower_tex_coords,
             &(ac_nir_lower_tex_coords_options){
-               .gfx_level = sel->screen->info.gfx_level,
                .lower_array_layer_round_even = !sel->screen->info.compiler_info.conformant_trunc_coord,
             });
 
@@ -1069,6 +1074,11 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
       };
 
       NIR_PASS(progress, nir, ac_nir_lower_ps_late, &late_options);
+   }
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(progress, nir, nir_lower_io_to_scalar, nir_var_shader_in, NULL, NULL);
+      NIR_PASS(progress, nir, ac_nir_lower_fs_input_loads, &ctx->args.ac);
    }
 
    assert(shader->wave_size == 32 || shader->wave_size == 64);
@@ -1172,7 +1182,7 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
 
    NIR_PASS(progress, nir, si_nir_lower_abi, shader, &ctx->args);
    /* Global access lowering must be called after lowering ABI which emits regular load_global intrinsics. */
-   NIR_PASS(progress, nir, ac_nir_lower_global_access);
+   NIR_PASS(progress, nir, ac_nir_lower_global_access, sel->screen->info.gfx_level);
    NIR_PASS(progress, nir, nir_lower_int64);
    NIR_PASS(progress, nir, nir_lower_fp16_casts, nir_lower_fp16_split_fp64);
 
@@ -1218,50 +1228,9 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
 
    si_nir_late_opts(nir);
 
-   /* Only do this for GPUs supporting 16-bit packed math. */
-   if (sel->screen->info.compiler_info.has_packed_math_16bit) {
-      /* Optimize types of image_sample sources and destinations.
-       *
-       * The image_sample sources bit sizes are:
-       *   nir_tex_src_coord:       a16 ? 16 : 32
-       *   nir_tex_src_comparator:  32
-       *   nir_tex_src_offset:      32
-       *   nir_tex_src_bias:        a16 ? 16 : 32
-       *   nir_tex_src_lod:         a16 ? 16 : 32
-       *   nir_tex_src_min_lod:     a16 ? 16 : 32
-       *   nir_tex_src_ms_index:    a16 ? 16 : 32
-       *   nir_tex_src_ddx:         has_g16 ? (g16 ? 16 : 32) : (a16 ? 16 : 32)
-       *   nir_tex_src_ddy:         has_g16 ? (g16 ? 16 : 32) : (a16 ? 16 : 32)
-       *
-       * We only use a16/g16 if all of the affected sources are 16bit.
-       */
-      bool separate_g16 = sel->screen->info.gfx_level >= GFX10;
-      struct nir_opt_tex_srcs_options opt_srcs_options[] = {
-         {
-            .sampler_dims =
-               ~(BITFIELD_BIT(GLSL_SAMPLER_DIM_CUBE) | BITFIELD_BIT(GLSL_SAMPLER_DIM_BUF)),
-            .src_types = (1 << nir_tex_src_coord) | (1 << nir_tex_src_lod) |
-                         (1 << nir_tex_src_bias) | (1 << nir_tex_src_min_lod) |
-                         (1 << nir_tex_src_ms_index) |
-                         (separate_g16 ? 0 : (1 << nir_tex_src_ddx) | (1 << nir_tex_src_ddy)),
-         },
-         {
-            .sampler_dims = ~BITFIELD_BIT(GLSL_SAMPLER_DIM_CUBE),
-            .src_types = (1 << nir_tex_src_ddx) | (1 << nir_tex_src_ddy),
-         },
-      };
-      struct nir_opt_16bit_tex_image_options opt_16bit_options = {
-         .rounding_mode = nir_rounding_mode_undef,
-         .opt_tex_dest_types = nir_type_float | nir_type_int | nir_type_uint,
-         .opt_image_dest_types = nir_type_float | nir_type_int | nir_type_uint,
-         .integer_dest_saturates = true,
-         .opt_image_store_data = true,
-         .opt_image_srcs = true,
-         .opt_srcs_options_count = separate_g16 ? 2 : 1,
-         .opt_srcs_options = opt_srcs_options,
-      };
+   if (sel->screen->info.gfx_level >= GFX8) {
       bool run_copy_prop = false;
-      NIR_PASS(run_copy_prop, nir, nir_opt_16bit_tex_image, &opt_16bit_options);
+      NIR_PASS(run_copy_prop, nir, ac_nir_opt_16bit_tex_image, sel->screen->info.gfx_level);
 
       /* Optimizing 16bit texture/image dests leaves scalar moves that stops
        * nir_opt_vectorize from vectorzing the alu uses of them.
@@ -1271,7 +1240,9 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
          NIR_PASS(_, nir, nir_opt_dce);
       }
 
-      NIR_PASS(_, nir, nir_opt_vectorize, ac_nir_opt_vectorize_cb, &sel->screen->info.gfx_level);
+      /* Only do this for GPUs supporting 16-bit packed math. */
+      if (sel->screen->info.compiler_info.has_packed_math_16bit)
+         NIR_PASS(_, nir, nir_opt_vectorize, ac_nir_opt_vectorize_cb, &sel->screen->info.gfx_level);
    }
 
    NIR_PASS(_, nir, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &sel->screen->info.gfx_level);
@@ -1288,6 +1259,8 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
 
    /* This must be done after si_nir_late_opts() because it may generate vec const. */
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
 
    /* This helps LLVM form VMEM clauses and thus get more GPU cache hits.
     * 200 is tuned for Viewperf. It should be done last.
@@ -1421,12 +1394,15 @@ si_nir_generate_gs_copy_shader(struct si_screen *sscreen,
                .use_llvm = !nir->info.use_aco_amd,
             });
 
-   NIR_PASS(_, nir, ac_nir_lower_global_access);
+   NIR_PASS(_, nir, ac_nir_lower_global_access, sscreen->info.gfx_level);
    NIR_PASS(_, nir, nir_lower_int64);
 
    si_nir_opts(gs_selector->screen, nir, false);
 
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+
    /* This pass must be last. */
    si_get_late_shader_variant_info(shader, &linked.consumer.args, nir);
 
@@ -1756,6 +1732,8 @@ static void si_get_ps_prolog_key(struct si_shader *shader, union si_shader_part_
        key->ps_prolog.states.force_samplemask_to_helper_invocation);
    key->ps_prolog.uses_persp_centroid =
       G_0286CC_PERSP_CENTROID_ENA(shader->config.spi_ps_input_addr); /* addr because the PS prolog may use it */
+   key->ps_prolog.uses_persp_pull_model =
+      G_0286CC_PERSP_PULL_MODEL_ENA(shader->config.spi_ps_input_ena);
    /* The PS prolog can change one to the other, so we need both or neither to be set. */
    assert(G_0286CC_LINEAR_SAMPLE_ENA(shader->config.spi_ps_input_addr) ==
           G_0286CC_LINEAR_CENTER_ENA(shader->config.spi_ps_input_addr));
@@ -1773,9 +1751,6 @@ static void si_get_ps_prolog_key(struct si_shader *shader, union si_shader_part_
       G_0286CC_ANCILLARY_ENA(shader->config.spi_ps_input_addr); /* addr because the PS prolog may use it */
    key->ps_prolog.uses_sample_coverage =
       G_0286CC_SAMPLE_COVERAGE_ENA(shader->config.spi_ps_input_addr); /* addr because the PS prolog may use it */
-
-   if (shader->key.ps.part.prolog.poly_stipple)
-      shader->info.uses_vmem_load_other = true;
 
    if (shader->info.ps_colors_read) {
       uint8_t *color = shader->selector->info.color_attr_index;
@@ -2101,9 +2076,8 @@ bool si_create_shader_variant(struct si_screen *sscreen, struct ac_llvm_compiler
          shader->config.scratch_bytes_per_wave =
             MAX2(shader->config.scratch_bytes_per_wave,
                  shader->previous_stage->config.scratch_bytes_per_wave);
+         shader->config.mem_ordered |= shader->previous_stage->config.mem_ordered;
 
-         shader->info.uses_vmem_load_other |= shader->previous_stage->info.uses_vmem_load_other;
-         shader->info.uses_vmem_sampler_or_bvh |= shader->previous_stage->info.uses_vmem_sampler_or_bvh;
          shader->info.uses_sysval_instance_id |= shader->previous_stage->info.uses_sysval_instance_id;
          shader->info.uses_sysval_base_instance |= shader->previous_stage->info.uses_sysval_base_instance;
          shader->info.uses_sysval_draw_id |= shader->previous_stage->info.uses_sysval_draw_id;

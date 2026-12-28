@@ -1,10 +1,29 @@
 # Copyright © 2017 Intel Corporation
 # SPDX-License-Identifier: MIT
 
+radv_tracepoints = custom_target(
+  'radv_tracepoints.[ch]',
+  input: ['radv_tracepoints.py', vk_api_xml],
+  output: ['radv_tracepoints.c', 'radv_entrypoint_tracepoints.c', 'radv_tracepoints_perfetto.h', 'radv_tracepoints.h'],
+  command: [
+    prog_python, '@INPUT0@',
+    '--import-path', mesa_python_path,
+    '--src','@OUTPUT0@',
+    '--entrypoints-src', '@OUTPUT1@',
+    '--perfetto-hdr', '@OUTPUT2@',
+    '--hdr', '@OUTPUT3@',
+    '--xml', '@INPUT1@',
+  ],
+  depend_files: u_trace_py,
+)
+
+idep_radv_tracepoints = declare_dependency(
+  sources: radv_tracepoints,
+)
+
 radv_entrypoints_gen_command = [
   prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
-  '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@',
-  '--beta', with_vulkan_beta.to_string()
+  '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', vulkan_gen_beta_arg,
 ]
 
 radv_entrypoints_gen_command += [
@@ -16,6 +35,7 @@ radv_entrypoints_gen_command += [
   '--device-prefix', 'rra',
   '--device-prefix', 'rmv',
   '--device-prefix', 'ctx_roll',
+  '--device-prefix', 'utrace',
 
   # Command buffer annotation layer entrypoints
   '--device-prefix', 'annotate',
@@ -31,24 +51,25 @@ radv_entrypoints = custom_target(
 
 radv_drirc = custom_target(
   'radv_drirc',
-  input  : [files('radv_drirc_gen.py'), drirc_gen, join_paths(dir_source_root, 'src/util/00-radv-defaults.conf')],
+  input  : [files('radv_drirc_gen.py'), drirc_gen, '00-radv-defaults.conf', '01-radv-performance.conf'],
   output : ['radv_drirc.c', 'radv_drirc.h'],
   command : [
     prog_python, '@INPUT0@',
     '--import-path', join_paths(dir_source_root, 'src/util'),
     '--drirc-src', '@OUTPUT0@',
     '--drirc-hdr', '@OUTPUT1@',
-    '--validate', '@INPUT2@',
+    '--validate', '@INPUT2@', '@INPUT3@',
   ],
 )
 
 libradv_files = files(
-  'bvh/bvh.h',
+  'bvh/bvh_defines.h',
   'layers/radv_app_workarounds.c',
   'layers/radv_ctx_roll_layer.c',
   'layers/radv_rmv_layer.c',
   'layers/radv_rra_layer.c',
   'layers/radv_sqtt_layer.c',
+  'layers/radv_utrace_layer.c',
   'meta/radv_meta.c',
   'meta/radv_meta.h',
   'meta/radv_meta_astc_decode.c',
@@ -89,9 +110,7 @@ libradv_files = files(
   'nir/radv_nir_lower_primitive_shading_rate.c',
   'nir/radv_nir_lower_printf.c',
   'nir/radv_nir_lower_ray_queries.c',
-  'nir/radv_nir_lower_view_index.c',
   'nir/radv_nir_lower_vs_inputs.c',
-  'nir/radv_nir_opt_fs_builtins.c',
   'nir/radv_nir_opt_tid_function.c',
   'nir/radv_nir_remap_color_attachment.c',
   'nir/radv_nir_rt_common.c',
@@ -100,7 +119,6 @@ libradv_files = files(
   'nir/radv_nir_rt_stage_functions.c',
   'nir/radv_nir_rt_stage_monolithic.c',
   'nir/radv_nir_rt_traversal_shader.c',
-  'nir/radv_nir_trim_fs_color_exports.c',
   'tools/radv_debug_hang.c',
   'tools/radv_debug_hang.h',
   'tools/radv_debug_nir.c',
@@ -120,6 +138,7 @@ libradv_files = files(
   'radv_acceleration_structure.c',
   'radv_android.c',
   'radv_android.h',
+  'radv_anti_lag.c',
   'radv_buffer.c',
   'radv_buffer.h',
   'radv_buffer_view.c',
@@ -150,6 +169,8 @@ libradv_files = files(
   'radv_event.h',
   'radv_formats.c',
   'radv_formats.h',
+  'radv_graphics_state.c',
+  'radv_graphics_state.h',
   'radv_host_image_copy.c',
   'radv_image.c',
   'radv_image.h',
@@ -183,6 +204,10 @@ libradv_files = files(
   'radv_shader.h',
   'radv_shader_args.c',
   'radv_shader_args.h',
+  'radv_shader_compute.c',
+  'radv_shader_compute.h',
+  'radv_shader_graphics.c',
+  'radv_shader_graphics.h',
   'radv_shader_info.c',
   'radv_shader_info.h',
   'radv_shader_object.c',
@@ -208,7 +233,9 @@ if not with_platform_windows
   )
 endif
 
-if amd_with_llvm
+radv_with_llvm_backend = amd_with_llvm and not with_mesa_ndebug
+
+if radv_with_llvm_backend
   libradv_files += files(
     'radv_llvm_helper.cpp',
     'radv_llvm_helper.h',
@@ -223,9 +250,14 @@ subdir('layers')
 
 radv_deps = []
 radv_flags = cc.get_supported_arguments(['-Wimplicit-fallthrough', '-Wshadow'])
+radv_flags += '-DRADV_LLVM_BACKEND=@0@'.format(radv_with_llvm_backend.to_int())
 
 if with_amdgpu_virtio
   radv_flags += '-DHAVE_AMDGPU_VIRTIO'
+endif
+
+if with_amd_rdp
+  radv_flags += '-DRADV_SUPPORT_RDP'
 endif
 
 if with_platform_x11
@@ -249,22 +281,28 @@ if radv_build_id != ''
   radv_flags += '-DRADV_BUILD_ID_OVERRIDE="' + radv_build_id + '"'
 endif
 
+radv_u_trace = get_option('radv-u_trace')
+if radv_u_trace
+  radv_flags += '-DRADV_U_TRACE=1'
+endif
+
 libvulkan_radeon = shared_library(
   'vulkan_radeon',
-  [libradv_files, radv_entrypoints, radv_drirc, sha1_h, radix_sort_spv, bvh_spv, radv_annotate_layer],
+  [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
   vs_module_defs : vulkan_api_def,
   include_directories : [
     inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,
     inc_util, inc_virtio_gpu
   ],
   link_with : [
-    libamd_common, libamd_common_llvm, libamdgpu_addrlib,
+    libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib,
   ],
   dependencies : [
     dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
     dep_valgrind, radv_deps, idep_aco,
     idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
     idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig,
+    idep_radv_tracepoints,
   ],
   c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
   cpp_args : [radv_flags, cpp_msvc_compat_args],
@@ -341,7 +379,9 @@ if with_radv_tests
       'radv_tests',
       files(
         'nir/radv_nir_lower_hit_attrib_derefs.c',
+        'nir/radv_nir_lower_opt_fs_frag_pos.c',
         'tests/radv_nir_lower_hit_attrib_derefs_tests.cpp',
+        'tests/radv_nir_lower_opt_fs_frag_pos_tests.cpp',
         'tests/helpers.cpp',
         'tests/helpers.h',
         'tests/drirc.cpp',

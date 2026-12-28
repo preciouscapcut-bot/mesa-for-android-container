@@ -13,8 +13,8 @@ section_start angle "Building ANGLE"
 # setting up the environment variables locally
 ci_tag_build_time_check "ANGLE_TAG"
 
-ANGLE_REV="836636df1b06034b39a4a2a68b811ecf6f9b674f"
-DEPOT_REV="5982a1aeb33dc36382ed8c62eddf52a6135e7dd3"
+ANGLE_REV="b7a90a6cc08e52857a6addc2bc2e569b7b01e9df"
+DEPOT_REV="6fbb6012d6138844379a2df23eea5e86a2ea6696"
 
 # Set ANGLE_ARCH based on DEBIAN_ARCH if it hasn't been explicitly defined
 if [[ -z "${ANGLE_ARCH:-}" ]]; then
@@ -33,6 +33,7 @@ git fetch --depth 1 origin "$DEPOT_REV"
 git checkout FETCH_HEAD
 export PATH=/depot-tools:$PATH
 export DEPOT_TOOLS_UPDATE=0
+./ensure_bootstrap
 popd
 
 mkdir /angle-build

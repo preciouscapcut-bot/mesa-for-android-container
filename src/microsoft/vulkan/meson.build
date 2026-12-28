@@ -8,14 +8,14 @@ dzn_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'dzn',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
 
 dzn_drirc = custom_target(
   'dzn_drirc',
-  input  : [files('dzn_drirc_gen.py'), drirc_gen, join_paths(dir_source_root, 'src/util/00-dzn-defaults.conf')],
+  input  : [files('dzn_drirc_gen.py'), drirc_gen, '00-dzn-defaults.conf'],
   output : ['dzn_drirc.c', 'dzn_drirc.h'],
   command : [
     prog_python, '@INPUT0@',

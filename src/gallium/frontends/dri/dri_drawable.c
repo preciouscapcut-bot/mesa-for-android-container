@@ -32,6 +32,7 @@
 #include "dri_screen.h"
 #include "dri_context.h"
 #include "dri_drawable.h"
+#include "dri_helpers.h"
 
 #include "pipe/p_screen.h"
 #include "util/format/u_format.h"
@@ -41,6 +42,43 @@
 #include "state_tracker/st_context.h"
 
 static uint32_t drifb_ID = 0;
+
+static void
+dri_drawable_allocate_textures(struct dri_context *ctx,
+                               struct dri_drawable *drawable,
+                               const enum st_attachment_type *statts,
+                               unsigned count)
+{
+   switch (drawable->screen->type) {
+   case DRI_SCREEN_DRI3:
+   case DRI_SCREEN_KMS_SWRAST:
+      dri2_allocate_textures(ctx, drawable, statts, count);
+      break;
+   case DRI_SCREEN_SWRAST:
+      drisw_allocate_textures(ctx, drawable, statts, count);
+      break;
+   case DRI_SCREEN_KOPPER:
+      kopper_allocate_textures(ctx, drawable, statts, count);
+      break;
+   }
+}
+
+static void
+dri_drawable_update_info(struct dri_drawable *drawable)
+{
+   switch (drawable->screen->type) {
+   case DRI_SCREEN_DRI3:
+   case DRI_SCREEN_KMS_SWRAST:
+      dri2_update_drawable_info(drawable);
+      break;
+   case DRI_SCREEN_SWRAST:
+      drisw_update_drawable_info(drawable);
+      break;
+   case DRI_SCREEN_KOPPER:
+      kopper_update_drawable_info(drawable);
+      break;
+   }
+}
 
 static bool
 dri_st_framebuffer_validate(struct st_context *st,
@@ -73,10 +111,10 @@ dri_st_framebuffer_validate(struct st_context *st,
       new_stamp = (drawable->texture_stamp != lastStamp);
 
       if (new_stamp || new_mask) {
-         if (new_stamp && drawable->update_drawable_info)
-            drawable->update_drawable_info(drawable);
+         if (new_stamp)
+            dri_drawable_update_info(drawable);
 
-         drawable->allocate_textures(ctx, drawable, statts, count);
+         dri_drawable_allocate_textures(ctx, drawable, statts, count);
 
          /* add existing textures */
          for (i = 0; i < ST_ATTACHMENT_COUNT; i++) {
@@ -106,6 +144,12 @@ dri_st_framebuffer_validate(struct st_context *st,
    if (!out)
       return true;
 
+   /* Once the state tracker gets the attachments it may render to them again.
+    * This also invalidates the optimization when validation reused an image
+    * without calling allocate_textures().
+    */
+   drawable->back_buffer_fenced = false;
+
    /* Set the window-system buffers for the gallium frontend. */
    for (i = 0; i < count; i++)
       pipe_resource_reference(&out[i], textures[statts[i]]);
@@ -127,8 +171,16 @@ dri_st_framebuffer_flush_front(struct st_context *st,
    struct dri_context *ctx = (struct dri_context *)st->frontend_context;
    struct dri_drawable *drawable = (struct dri_drawable *)pdrawable;
 
-   /* XXX remove this and just set the correct one on the framebuffer */
-   return drawable->flush_frontbuffer(ctx, drawable, statt);
+   switch (drawable->screen->type) {
+   case DRI_SCREEN_DRI3:
+   case DRI_SCREEN_KMS_SWRAST:
+      return dri2_flush_frontbuffer(ctx, drawable, statt);
+   case DRI_SCREEN_SWRAST:
+      return drisw_flush_frontbuffer(ctx, drawable, statt);
+   case DRI_SCREEN_KOPPER:
+      return kopper_flush_frontbuffer(ctx, drawable, statt);
+   }
+   UNREACHABLE("unknown dri screen type");
 }
 
 /**
@@ -141,8 +193,18 @@ dri_st_framebuffer_flush_swapbuffers(struct st_context *st,
    struct dri_context *ctx = (struct dri_context *)st->frontend_context;
    struct dri_drawable *drawable = (struct dri_drawable *)pdrawable;
 
-   if (drawable->flush_swapbuffers)
-      drawable->flush_swapbuffers(ctx, drawable);
+   switch (drawable->screen->type) {
+   case DRI_SCREEN_DRI3:
+   case DRI_SCREEN_KMS_SWRAST:
+      dri2_flush_swapbuffers(ctx, drawable);
+      break;
+   case DRI_SCREEN_SWRAST:
+      drisw_flush_swapbuffers(ctx, drawable);
+      break;
+   case DRI_SCREEN_KOPPER:
+      kopper_flush_swapbuffers(ctx, drawable);
+      break;
+   }
 
    return true;
 }
@@ -214,8 +276,18 @@ dri_destroy_drawable(struct dri_drawable *drawable)
    /* Notify the st manager that this drawable is no longer valid */
    st_api_destroy_drawable(&drawable->base);
 
-   if (screen->type == DRI_SCREEN_KOPPER)
+   switch (screen->type) {
+   case DRI_SCREEN_DRI3:
+   case DRI_SCREEN_KMS_SWRAST:
+      dri2_destroy_drawable(drawable);
+      break;
+   case DRI_SCREEN_SWRAST:
+      drisw_destroy_drawable(drawable);
+      break;
+   case DRI_SCREEN_KOPPER:
       kopper_destroy_drawable(drawable);
+      break;
+   }
 
    FREE(drawable->damage_rects);
    FREE(drawable);
@@ -305,10 +377,52 @@ dri_set_tex_buffer2(struct dri_context *ctx, GLint target,
          }
       }
 
-      drawable->update_tex_buffer(drawable, ctx, pt);
+      switch (drawable->screen->type) {
+      case DRI_SCREEN_DRI3:
+      case DRI_SCREEN_KMS_SWRAST:
+         dri2_update_tex_buffer(drawable, ctx, pt);
+         break;
+      case DRI_SCREEN_SWRAST:
+         drisw_update_tex_buffer(drawable, ctx, pt);
+         break;
+      case DRI_SCREEN_KOPPER:
+         kopper_update_tex_buffer(drawable, ctx, pt);
+         break;
+      }
 
       st_context_teximage(ctx->st, target, 0, internal_format, pt, false);
    }
+}
+
+bool
+dri_drawable_bind_images(struct dri_context *ctx,
+                         struct dri_drawable *drawable,
+                         struct __DRIimageList *images)
+{
+   if (images->image_mask & __DRI_IMAGE_BUFFER_FRONT) {
+      struct pipe_resource *texture = images->front->texture;
+
+      drawable->w = texture->width0;
+      drawable->h = texture->height0;
+
+      pipe_resource_reference(&drawable->textures[ST_ATTACHMENT_FRONT_LEFT],
+                              texture);
+      dri_image_fence_sync(ctx, images->front);
+   }
+
+   if (images->image_mask & (__DRI_IMAGE_BUFFER_BACK |
+                             __DRI_IMAGE_BUFFER_SHARED)) {
+      struct pipe_resource *texture = images->back->texture;
+
+      drawable->w = texture->width0;
+      drawable->h = texture->height0;
+
+      pipe_resource_reference(&drawable->textures[ST_ATTACHMENT_BACK_LEFT],
+                              texture);
+      dri_image_fence_sync(ctx, images->back);
+   }
+
+   return images->image_mask & __DRI_IMAGE_BUFFER_SHARED;
 }
 
 /**
@@ -392,6 +506,73 @@ dri_pipe_blit(struct pipe_context *pipe,
    pipe->blit(pipe, &blit);
 }
 
+/**
+ * Allocate the private MSAA color buffers for the color attachments in
+ * \p statts, initialized from the single-sample buffers.
+ *
+ * \p templ must have the drawable's dimensions.
+ */
+void
+dri_drawable_allocate_msaa_textures(struct dri_context *ctx,
+                                    struct dri_drawable *drawable,
+                                    const enum st_attachment_type *statts,
+                                    unsigned statts_count,
+                                    const struct pipe_resource *templ)
+{
+   struct pipe_screen *pscreen = drawable->screen->base.screen;
+   struct pipe_resource msaa_templ = *templ;
+
+   if (drawable->stvis.samples <= 1)
+      return;
+
+   for (unsigned i = 0; i < statts_count; i++) {
+      enum st_attachment_type statt = statts[i];
+
+      if (statt == ST_ATTACHMENT_DEPTH_STENCIL)
+         continue;
+
+      if (drawable->textures[statt]) {
+         msaa_templ.format = drawable->textures[statt]->format;
+         msaa_templ.bind = drawable->textures[statt]->bind &
+                           (PIPE_BIND_RENDER_TARGET | PIPE_BIND_BLENDABLE |
+                            PIPE_BIND_SAMPLER_VIEW);
+         msaa_templ.nr_samples = drawable->stvis.samples;
+         msaa_templ.nr_storage_samples = drawable->stvis.samples;
+
+         /* Try to reuse the resource.
+          * (the other resource parameters should be constant)
+          */
+         if (!drawable->msaa_textures[statt] ||
+             drawable->msaa_textures[statt]->width0 != msaa_templ.width0 ||
+             drawable->msaa_textures[statt]->height0 != msaa_templ.height0) {
+            /* Allocate a new one. */
+            pipe_resource_reference(&drawable->msaa_textures[statt], NULL);
+
+            drawable->msaa_textures[statt] =
+               pscreen->resource_create(pscreen, &msaa_templ);
+            assert(drawable->msaa_textures[statt]);
+
+            /* If there are any MSAA resources, we should initialize them
+             * such that they contain the same data as the single-sample
+             * resources we just got from the X server.
+             *
+             * The reason for this is that the gallium frontend (and
+             * therefore the app) can access the MSAA resources only.
+             * The single-sample resources are not exposed
+             * to the gallium frontend.
+             *
+             */
+            dri_pipe_blit(ctx->st->pipe,
+                          drawable->msaa_textures[statt],
+                          drawable->textures[statt]);
+         }
+      }
+      else {
+         pipe_resource_reference(&drawable->msaa_textures[statt], NULL);
+      }
+   }
+}
+
 struct notify_before_flush_cb_args {
    struct dri_context *ctx;
    struct dri_drawable *drawable;
@@ -455,30 +636,36 @@ notify_before_flush_cb(void* _args)
  * \param flags             a combination of _DRI2_FLUSH_xxx flags
  * \param throttle_reason   the reason for throttling, 0 = no throttling
  */
-void
-dri_flush(struct dri_context *ctx,
-          struct dri_drawable *drawable,
-          unsigned flags,
-          enum __DRI2throttleReason reason)
+static int
+dri_flush_impl(struct dri_context *ctx,
+               struct dri_drawable *drawable,
+               unsigned flags,
+               enum __DRI2throttleReason reason,
+               bool request_fence_fd)
 {
    struct st_context *st;
+   struct pipe_screen *screen;
+   struct pipe_fence_handle *new_fence = NULL;
    unsigned flush_flags;
+   int fence_fd = -1;
    struct notify_before_flush_cb_args args = { 0 };
 
    if (!ctx) {
       assert(0);
-      return;
+      return -1;
    }
 
    st = ctx->st;
+   screen = ctx->screen->base.screen;
    _mesa_glthread_finish(st->ctx);
 
    if (drawable) {
       /* prevent recursion */
       if (drawable->flushing)
-         return;
+         return -1;
 
       drawable->flushing = true;
+      drawable->back_buffer_fenced = false;
    }
    else {
       flags &= ~__DRI2_FLUSH_DRAWABLE;
@@ -504,24 +691,56 @@ dri_flush(struct dri_context *ctx,
    if (reason == __DRI2_THROTTLE_SWAPBUFFER ||
        reason == __DRI2_NOTHROTTLE_SWAPBUFFER)
       flush_flags |= ST_FLUSH_END_OF_FRAME;
+   if (flags & __DRI2_FLUSH_ASYNC)
+      flush_flags |= ST_FLUSH_ASYNC;
+
+   if (request_fence_fd && screen->caps.native_fence_fd) {
+      if (st->pipe->set_context_param) {
+         st->pipe->set_context_param(st->pipe,
+                                     PIPE_CONTEXT_PARAM_EXPLICIT_PRESENT_FENCE,
+                                     true);
+      }
+      flush_flags |= ST_FLUSH_FENCE_FD;
+   } else {
+      request_fence_fd = false;
+   }
 
    /* Flush the context and throttle if needed. */
-   if (ctx->screen->throttle &&
-       drawable &&
-       (reason == __DRI2_THROTTLE_SWAPBUFFER ||
-        reason == __DRI2_THROTTLE_FLUSHFRONT)) {
+   const bool throttle = ctx->screen->throttle && drawable &&
+      (reason == __DRI2_THROTTLE_SWAPBUFFER ||
+       reason == __DRI2_THROTTLE_FLUSHFRONT);
 
-      struct pipe_screen *screen = drawable->screen->base.screen;
-      struct pipe_fence_handle *new_fence = NULL;
-
+   if ((flags & (__DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_CONTEXT)) &&
+       (throttle || request_fence_fd)) {
       st_context_flush(st, flush_flags, &new_fence, args.ctx ? notify_before_flush_cb : NULL, &args);
 
-      /* throttle on the previous fence */
-      if (drawable->throttle_fence) {
-         screen->fence_finish(screen, NULL, drawable->throttle_fence, OS_TIMEOUT_INFINITE);
-         screen->fence_reference(screen, &drawable->throttle_fence, NULL);
+      if (request_fence_fd && new_fence)
+         fence_fd = screen->fence_get_fd(screen, new_fence);
+
+      /* If native-fence export failed after the rendering flush, wait on the
+       * exact pipe fence before allowing an unfenced Present request.
+       */
+      if (request_fence_fd && fence_fd < 0) {
+         if (!new_fence)
+            st_context_flush(st, 0, &new_fence, NULL, NULL);
+         if (new_fence)
+            screen->fence_finish(screen, NULL, new_fence,
+                                 OS_TIMEOUT_INFINITE);
       }
-      drawable->throttle_fence = new_fence;
+
+      if (throttle) {
+         /* throttle on the previous fence */
+         if (drawable->throttle_fence) {
+            screen->fence_finish(screen, NULL, drawable->throttle_fence,
+                                 OS_TIMEOUT_INFINITE);
+            screen->fence_reference(screen, &drawable->throttle_fence, NULL);
+         }
+         drawable->throttle_fence = new_fence;
+         new_fence = NULL;
+      }
+
+      if (new_fence)
+         screen->fence_reference(screen, &new_fence, NULL);
    }
    else if (flags & (__DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_CONTEXT)) {
       st_context_flush(st, flush_flags, NULL, args.ctx ? notify_before_flush_cb : NULL, &args);
@@ -549,7 +768,33 @@ dri_flush(struct dri_context *ctx,
       p_atomic_inc(&drawable->base.stamp);
    }
 
+   if (drawable && args.ctx && fence_fd >= 0 &&
+       !ctx->is_shared_buffer_bound &&
+       (reason == __DRI2_THROTTLE_SWAPBUFFER ||
+        reason == __DRI2_NOTHROTTLE_SWAPBUFFER)) {
+      drawable->back_buffer_fenced = true;
+   }
+
    st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
+   return fence_fd;
+}
+
+void
+dri_flush(struct dri_context *ctx,
+          struct dri_drawable *drawable,
+          unsigned flags,
+          enum __DRI2throttleReason reason)
+{
+   dri_flush_impl(ctx, drawable, flags, reason, false);
+}
+
+int
+dri_flush_with_fence_fd(struct dri_context *ctx,
+                        struct dri_drawable *drawable,
+                        unsigned flags,
+                        enum __DRI2throttleReason reason)
+{
+   return dri_flush_impl(ctx, drawable, flags, reason, true);
 }
 
 /**

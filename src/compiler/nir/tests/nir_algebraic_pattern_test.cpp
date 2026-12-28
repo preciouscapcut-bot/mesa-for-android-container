@@ -160,7 +160,7 @@ map_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    else
       ty = INT;
    test->inputs.push_back(nir_algebraic_pattern_test_input(nir_instr_as_load_const(nir_def_instr(load)),
-                                                           ty, test->fuzzing_bits));
+                                                           ty, test->fuzzing_bits, nir_intrinsic_base(intr)));
    test->fuzzing_bits += get_seed_bit_size(ty) * intr->def.num_components;
 
    nir_def_replace(&intr->def, load);
@@ -281,7 +281,19 @@ nir_algebraic_pattern_test::skip_test(nir_alu_instr *alu, uint32_t bit_size,
 static bool
 compare_inexact(double a, double b, uint32_t bit_size)
 {
-   return abs(a - b) > pow(0.5, bit_size / 4);
+   double diff = fabs(a - b);
+   double tol = pow(0.5, bit_size / 4);
+   if (diff <= tol)
+      return false;
+   /* For large-magnitude values, also allow relative tolerance so that
+    * patterns like ~f2f64(u2f(a)) -> u2f64(a) pass when the difference
+    * is small relative to the values' magnitude (the intermediate float
+    * representation loses precision, but the relative error is tiny).
+    */
+   double scale = fabs(a) + fabs(b);
+   if (scale > 0.0 && diff / scale <= tol)
+      return false;
+   return true;
 }
 
 /* Returns true if this expression means the testcase passed with these input values
@@ -329,9 +341,21 @@ nir_algebraic_pattern_test::evaluate_expression(nir_instr *instr)
                       * outputs!  This handles (poorly) the expected inexactness
                       * of e.g. the pack_half_2x16_split ->
                       * pack_half_2x16_rtz_split transform.
+                      *
+                      * Integer bit patterns like INT64_MAX (0x7FFFFFFFFFFFFFFF)
+                      * are NaN when reinterpreted as float64, making the float
+                      * comparison meaningless.  Fall back to a relative integer
+                      * comparison in that case.
                       */
-                     if (compare_inexact(af, bf, bit_size))
+                     if (!is_float && (isnan(af) || isnan(bf))) {
+                        uint64_t diff = au > bu ? au - bu : bu - au;
+                        uint64_t scale = MAX2(au, bu);
+                        double tol = pow(0.5, bit_size / 4);
+                        if (scale > 0 && (double)diff / (double)scale > tol)
+                           return false;
+                     } else if (compare_inexact(af, bf, bit_size)) {
                         return false;
+                     }
                   }
                } else {
                   return false;
@@ -451,11 +475,14 @@ nir_algebraic_pattern_test::set_inputs(uint32_t seed)
 bool
 nir_algebraic_pattern_test::check_variable_conds()
 {
-   if (variable_conds.empty())
+   if (variable_conds.empty() && !transform_cond)
       return true;
 
    nir_fp_analysis_state range_ht = nir_create_fp_analysis_state(b->impl);
    nir_search_state state = {
+      .shader = b->shader,
+      .options = b->shader->options,
+      .info = &b->shader->info,
       .range_ht = &range_ht,
       .numlsb_ht = _mesa_pointer_hash_table_create(NULL),
    };
@@ -470,6 +497,21 @@ nir_algebraic_pattern_test::check_variable_conds()
          result = false;
          break;
       }
+   }
+
+   if (result && transform_cond) {
+      nir_match_variable vars[NIR_SEARCH_MAX_VARIABLES];
+      for (auto input : inputs) {
+         nir_match_variable *var = &vars[input.index];
+         var->num_components = input.instr->def.num_components;
+         var->src.src = nir_src_for_ssa(&input.instr->def);
+         memset(var->src.swizzle, 0, sizeof(var->src.swizzle));
+         for (unsigned i = 0; i < input.instr->def.num_components; i++)
+            var->src.swizzle[i] = i;
+      }
+
+      if (!transform_cond(&state, vars))
+         result = false;
    }
 
    _mesa_hash_table_destroy(state.numlsb_ht, NULL);

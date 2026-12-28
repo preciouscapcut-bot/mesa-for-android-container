@@ -22,6 +22,7 @@
 #include "vk_command_buffer.h"
 #include "vk_format.h"
 #include "vk_meta.h"
+#include "poly/geometry.h"
 #include "util/u_tristate.h"
 
 #include "pan_fb.h"
@@ -48,6 +49,7 @@ struct panvk_attrib_buf {
 
 struct panvk_resolve_attachment {
    VkResolveModeFlagBits mode;
+   VkRenderingAttachmentFlagsKHR flags;
    struct panvk_image_view *dst_iview;
 };
 
@@ -134,15 +136,22 @@ struct panvk_rendering_state {
 };
 
 enum panvk_cmd_graphics_dirty_state {
+   PANVK_CMD_GRAPHICS_DIRTY_BASE_INSTANCE,
    PANVK_CMD_GRAPHICS_DIRTY_VS,
+   PANVK_CMD_GRAPHICS_DIRTY_TCS,
+   PANVK_CMD_GRAPHICS_DIRTY_TES,
+   PANVK_CMD_GRAPHICS_DIRTY_GS,
    PANVK_CMD_GRAPHICS_DIRTY_FS,
    PANVK_CMD_GRAPHICS_DIRTY_VB,
-   PANVK_CMD_GRAPHICS_DIRTY_IB,
    PANVK_CMD_GRAPHICS_DIRTY_OQ,
    PANVK_CMD_GRAPHICS_DIRTY_DESC_STATE,
    PANVK_CMD_GRAPHICS_DIRTY_RENDER_STATE,
    PANVK_CMD_GRAPHICS_DIRTY_VS_PUSH_UNIFORMS,
+   PANVK_CMD_GRAPHICS_DIRTY_TCS_PUSH_UNIFORMS,
+   PANVK_CMD_GRAPHICS_DIRTY_TES_PUSH_UNIFORMS,
+   PANVK_CMD_GRAPHICS_DIRTY_GS_PUSH_UNIFORMS,
    PANVK_CMD_GRAPHICS_DIRTY_FS_PUSH_UNIFORMS,
+   PANVK_CMD_GRAPHICS_DIRTY_IDVS,
    PANVK_CMD_GRAPHICS_DIRTY_STATE_COUNT,
 };
 
@@ -176,16 +185,51 @@ struct panvk_cmd_graphics_state {
    } fs;
 
    struct {
+      enum mesa_prim prim;
+      bool restart;
+   } idvs;
+
+   struct {
+      uint64_t push_uniforms;
+   } hw_vs;
+
+   struct {
       const struct panvk_shader *shader;
       struct panvk_shader_desc_state desc;
-      uint64_t push_uniforms;
+   } gs;
+
+   struct {
+      const struct panvk_shader *shader;
+      struct panvk_shader_desc_state desc;
+   } tes;
+
+   struct {
+      const struct panvk_shader *shader;
+      struct panvk_shader_desc_state desc;
+   } tcs;
+
+   struct {
+      struct poly_vertex_params vp;
+      uint64_t vp_addr;
+
+      struct poly_geometry_params gp;
+      uint64_t gp_addr;
+   } poly;
+
+   struct {
+      const struct panvk_shader *shader;
+      struct panvk_shader_desc_state desc;
 #if PAN_ARCH < 9
       uint64_t attribs;
       uint64_t attrib_bufs;
       uint64_t indirect_attribs_infos;
       uint64_t indirect_attrib_bufs_infos;
-      uint64_t indirect_varying_bufs_infos;
-      bool previous_draw_was_indirect;
+#else
+      /* The number of times desc is repeated.  Zero means that it is not
+       * repeated but also that it's re-usable across draws and we're not
+       * allowed to patch it from the CSF.
+       */
+      uint32_t desc_repeat_count;
 #endif
    } vs;
 
@@ -196,6 +240,7 @@ struct panvk_cmd_graphics_state {
 
 #if PAN_ARCH >= 10
    struct {
+      uint32_t base_instance;
       uint32_t attribs_changing_on_base_instance;
    } vi;
 #endif
@@ -295,6 +340,48 @@ panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
 
    return hierarchy_mask;
 }
+
+static inline const struct panvk_shader_variant *
+panvk_gfx_state_get_vs_variant(const struct panvk_cmd_graphics_state *gfx)
+{
+   if (gfx->gs.shader || gfx->tes.shader)
+      return &gfx->vs.shader->variants[PANVK_VS_VARIANT_SW];
+   else
+      return &gfx->vs.shader->variants[PANVK_VS_VARIANT_HW];
+}
+
+#define get_vs_variant(__cmdbuf)                                               \
+   panvk_gfx_state_get_vs_variant(&(__cmdbuf)->state.gfx)
+
+/* Anything that might change the value returned by get_vs_variant() makes
+ * users of the vertex shader dirty.
+ */
+#define vs_user_dirty(__cmdbuf)                                                \
+   (gfx_state_dirty(cmdbuf, VS) ||                                             \
+    gfx_state_dirty(cmdbuf, TES) ||                                            \
+    gfx_state_dirty(cmdbuf, GS))
+
+static inline const struct panvk_shader_variant *
+panvk_gfx_state_get_hw_vs(const struct panvk_cmd_graphics_state *gfx)
+{
+   if (gfx->gs.shader)
+      return panvk_rast_gs_variant(gfx->gs.shader);
+   else if (gfx->tes.shader)
+      UNREACHABLE("Tessellation not yet supported");
+   else
+      return panvk_hw_vs_variant(gfx->vs.shader);
+}
+
+/* Anything that might change the value returned by get_hw_vs() makes
+ * users of the vertex shader dirty.
+ */
+#define hw_vs_user_dirty(__cmdbuf)                                             \
+   (gfx_state_dirty(cmdbuf, VS) ||                                             \
+    gfx_state_dirty(cmdbuf, TES) ||                                            \
+    gfx_state_dirty(cmdbuf, GS))
+
+#define get_hw_vs(__cmdbuf)                                               \
+   panvk_gfx_state_get_hw_vs(&(__cmdbuf)->state.gfx)
 
 static inline bool
 fs_required(const struct panvk_cmd_graphics_state *state,
@@ -403,8 +490,11 @@ void panvk_per_arch(cmd_select_tile_size)(struct panvk_cmd_buffer *cmdbuf);
 
 struct panvk_draw_info {
    struct {
-      uint32_t size;
+      uint64_t buffer_dev_addr;
+      uint64_t buffer_size;
+      uint32_t index_size;
       uint32_t offset;
+      bool restart_enable;
    } index;
 
    struct {
@@ -427,10 +517,24 @@ struct panvk_draw_info {
       uint32_t stride;
    } indirect;
 
+   enum mesa_prim prim;
+
 #if PAN_ARCH < 9
    uint32_t layer_id;
 #endif
 };
+
+#define panvk_draw_info_index(__cmdbuf, __offset) {                            \
+   .buffer_dev_addr = (__cmdbuf)->state.gfx.ib.dev_addr,                       \
+   .buffer_size = (__cmdbuf)->state.gfx.ib.size,                               \
+   .index_size = (__cmdbuf)->state.gfx.ib.index_size,                          \
+   .offset = (__offset),                                                       \
+   .restart_enable =                                                           \
+      (__cmdbuf)->vk.dynamic_graphics_state.ia.primitive_restart_enable,       \
+}
+
+#define panvk_get_client_prim(__cmdbuf) vk_topology_to_mesa(                   \
+      (__cmdbuf)->vk.dynamic_graphics_state.ia.primitive_topology)
 
 void
 panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
@@ -481,6 +585,8 @@ color_attachment_read_mask(const struct panvk_shader_variant *fs,
       }
    }
 
+   catt_read_mask |= fs->fs.tile_image_color_read & color_attachment_mask;
+
    return catt_read_mask;
 }
 
@@ -493,7 +599,8 @@ z_attachment_read(const struct panvk_shader_variant *fs,
                          : ial->depth_att != MESA_VK_ATTACHMENT_UNUSED
                             ? BITFIELD_BIT(ial->depth_att + 1)
                             : 0;
-   return depth_mask & fs->fs.input_attachment_read;
+   return (depth_mask & fs->fs.input_attachment_read) ||
+          fs->fs.tile_image_z_read;
 }
 
 static inline bool
@@ -506,7 +613,8 @@ s_attachment_read(const struct panvk_shader_variant *fs,
                               ? BITFIELD_BIT(ial->stencil_att + 1)
                               : 0;
 
-   return stencil_mask & fs->fs.input_attachment_read;
+   return (stencil_mask & fs->fs.input_attachment_read) ||
+          fs->fs.tile_image_s_read;
 }
 
 #if PAN_ARCH >= 10

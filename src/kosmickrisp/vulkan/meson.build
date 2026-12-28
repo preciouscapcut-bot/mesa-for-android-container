@@ -5,6 +5,7 @@
 kk_device_dispatch_table_dependencies = declare_dependency(
   sources : [
     kk_dispatch_trampolines[1],
+    kk_dispatch_cmd[1],
   ],
 )
 
@@ -31,10 +32,21 @@ libkk_device_dispatch_table = static_library(
   build_by_default : false,
 )
 
+
+libkk_device_cmd_dispatch_table = static_library(
+  'kk_device_cmd_dispatch_table',
+  kk_dispatch_cmd,
+  include_directories : [inc_include, inc_src],
+  dependencies : kk_device_dispatch_table_dependencies_list,
+  c_args : c_msvc_compat_args,
+  gnu_symbol_visibility : 'hidden',
+  build_by_default : false,
+)
+
 idep_kk_device_dispatch_table = declare_dependency(
   # Instruct users of this library to link with --whole-archive.  Otherwise,
   # our weak function overloads may not resolve properly.
-  link_whole : [libkk_device_dispatch_table]
+  link_whole : [libkk_device_dispatch_table, libkk_device_cmd_dispatch_table]
 )
 
 kk_files = files(
@@ -76,7 +88,9 @@ kk_files = files(
   'kk_image.c',
   'kk_instance.h',
   'kk_instance.c',
+  'kk_nir_lower_custom_border.c',
   'kk_nir_lower_descriptors.c',
+  'kk_nir_lower_image_view_min_lod.c',
   'kk_nir_lower_multiview.c',
   'kk_nir_lower_null_images.c',
   'kk_nir_lower_textures.c',
@@ -100,6 +114,19 @@ kk_files = files(
   'kk_wsi.c',
 )
 
+kk_drirc = custom_target(
+  'kk_drirc',
+  input  : [files('kk_drirc_gen.py'), drirc_gen, '00-kk-defaults.conf'],
+  output : ['kk_drirc.c', 'kk_drirc.h'],
+  command : [
+    prog_python, '@INPUT0@',
+    '--import-path', join_paths(dir_source_root, 'src/util'),
+    '--drirc-src', '@OUTPUT0@',
+    '--drirc-hdr', '@OUTPUT1@',
+    '--validate', '@INPUT2@',
+  ],
+)
+
 kk_entrypoints = custom_target(
   'kk_entrypoints',
   input : [vk_entrypoints_gen, vk_api_xml],
@@ -107,7 +134,7 @@ kk_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'kk',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
@@ -134,6 +161,7 @@ libkk = static_library(
   [
     kk_files,
     kk_entrypoints,
+    kk_drirc,
     sha1_h,
   ],
   include_directories : [
@@ -162,7 +190,7 @@ kosmickrisp_mesa_icd = custom_target(
   output : 'kosmickrisp_mesa_icd.' + vulkan_manifest_suffix,
   command : [
     prog_python, '@INPUT0@',
-    '--api-version', '1.3', '--xml', '@INPUT1@',
+    '--api-version', '1.4', '--xml', '@INPUT1@',
     '--icd-lib-path', vulkan_icd_lib_path,
     '--icd-filename', icd_file_name,
     '--out', '@OUTPUT@',
@@ -179,7 +207,7 @@ kosmickrisp_icd = custom_target(
   output : 'kosmickrisp_mesa_devenv_icd.@0@.json'.format(host_machine.cpu()),
   command : [
     prog_python, '@INPUT0@',
-    '--api-version', '1.3', '--xml', '@INPUT1@',
+    '--api-version', '1.4', '--xml', '@INPUT1@',
     '--icd-lib-path', meson.current_build_dir(),
     '--icd-filename', icd_file_name,
     '--out', '@OUTPUT@',

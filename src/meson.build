@@ -1,6 +1,11 @@
 # Copyright © 2017 Intel Corporation
 # SPDX-License-Identifier: MIT
 
+mesa_python_path = [
+  join_paths(dir_source_root, 'src/util/perf/'),
+  join_paths(dir_source_root, 'src/vulkan/util/'),
+]
+
 subdir('gtest')
 subdir('c11/impl')
 subdir('android_stub')
@@ -25,6 +30,10 @@ if dep_llvm.found()
 else
   inc_amd_common_llvm = []
 endif
+
+inc_radv_bvh = include_directories('amd/vulkan/bvh')
+inc_radv_tools = include_directories('amd/vulkan/tools')
+inc_vulkan_bvh = include_directories('vulkan/runtime/bvh')
 
 glsl_util_files = files(
     'mesa/main/extensions_table.c',
@@ -51,6 +60,9 @@ if with_platform_x11
 endif
 if with_gallium_or_lvp or with_gbm or with_platform_wayland or with_platform_x11
   subdir('loader')
+endif
+if with_termux_va_wayland_shim
+  subdir('termux-va')
 endif
 subdir('compiler')
 if with_poly
@@ -86,13 +98,13 @@ endif
 if with_gallium_freedreno or with_freedreno_vk or with_tools.contains('freedreno')
   subdir('freedreno')
 endif
-if with_imagination_vk or with_tools.contains('imagination')
+if with_imagination_vk or with_tools.contains('imagination') or get_option('html-docs').allowed()
   subdir('imagination')
 endif
 if with_any_intel
   subdir('intel')
 endif
-if with_gallium_panfrost or with_gallium_lima or with_panfrost_vk or with_tools.contains('panfrost')
+if with_gallium_lima or with_any_panfrost
   subdir('panfrost')
 endif
 if with_microsoft_clc or with_gallium_d3d12 or with_spirv_to_dxil or with_microsoft_vk
@@ -104,10 +116,8 @@ endif
 if with_gfxstream_vk
   dep_virtgpu_kumquat_ffi = null_dep
   if with_virtgpu_kumquat
-    subdir('util/rust')
-    subdir('virtio/protocols')
-    subdir('virtio/virtgpu_kumquat')
-    subdir('virtio/virtgpu_kumquat_ffi')
+    subdir('virtio/magma-gpu-rs/lib')
+    subdir('virtio/magma-gpu-rs/ffi/virtgpu_kumquat_ffi')
   endif
   subdir('gfxstream')
 endif
